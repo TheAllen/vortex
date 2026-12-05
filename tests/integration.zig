@@ -1627,3 +1627,203 @@ test "P2.3 at the default info level no per-query record is written" {
     try testing.expect(std.mem.indexOf(u8, log, "shutting down signal=TERM") != null);
     try testing.expectEqual(@as(usize, 0), countLines(log, &.{"scope=query"}));
 }
+
+// ── Upstream failover (P4.3) ──────────────────────────────────────────────
+
+/// One attempt's timeout, `upstreams.attempt_timeout_ns` in the binary.
+const attempt_timeout_ms = 1_500;
+/// The sweeper's tick: an attempt is re-sent within one of these of its
+/// timeout.
+const sweep_tick_ms = 250;
+
+fn elapsedMs(since: std.Io.Timestamp) u64 {
+    return @intCast(since.untilNow(testing.io, .boot).toMilliseconds());
+}
+
+test "P4.3 a silent primary fails over to the secondary inside one query" {
+    var vortex = try Instance.start(testing.io, testing.allocator, .{ .secondary_upstream = true });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    var query_buf: [wire.max_message]u8 = undefined;
+    const started = std.Io.Clock.boot.now(testing.io);
+    try vortex.sendQuery(wire.query(&query_buf, 0xFA01, "failover.example.com", .{}));
+
+    // Strict priority: the primary is asked first, and is left silent.
+    var primary_buf: [wire.max_message]u8 = undefined;
+    const first = try vortex.recvUpstream(&primary_buf, harness.default_timeout_ms);
+
+    var secondary_buf: [wire.max_message]u8 = undefined;
+    const second = try vortex.recvSecondary(&secondary_buf, attempt_timeout_ms + sweep_tick_ms + harness.default_timeout_ms);
+    // Not before the attempt timed out, which separates a failover from
+    // fanning every query out to both.
+    try testing.expect(elapsedMs(started) >= attempt_timeout_ms);
+    // The same bytes, proxy ID included, so a reply to either attempt is an
+    // answer to the query.
+    try testing.expectEqualSlices(u8, first.data, second.data);
+
+    var reply_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendSecondaryReply(&second.from, try wire.reply(&reply_buf, second.data, .{
+        .addresses = &.{.{ 192, 0, 2, 77 }},
+    }));
+
+    var client_buf: [wire.max_message]u8 = undefined;
+    const answer = try vortex.recvClient(&client_buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 0xFA01), wire.id(answer));
+    try testing.expectEqual(@as(u4, wire.RCode.no_error), wire.rcode(answer));
+    try testing.expectEqual(@as(u16, 1), wire.ancount(answer));
+    // The point of failing over inside the query: an answer, well before the
+    // deadline that used to be the only way out, and SERVFAIL with it.
+    try testing.expect(elapsedMs(started) < upstream_deadline_ms);
+}
+
+test "P4.3 with one upstream, an unanswered attempt is re-sent to it" {
+    var vortex = try Instance.start(testing.io, testing.allocator, .{});
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    var query_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendQuery(wire.query(&query_buf, 0xFA11, "lost.example.com", .{}));
+
+    // The first datagram is "lost": received and never answered.
+    var lost_buf: [wire.max_message]u8 = undefined;
+    const lost = try vortex.recvUpstream(&lost_buf, harness.default_timeout_ms);
+    var resent_buf: [wire.max_message]u8 = undefined;
+    const resent = try vortex.recvUpstream(&resent_buf, attempt_timeout_ms + sweep_tick_ms + harness.default_timeout_ms);
+    try testing.expectEqualSlices(u8, lost.data, resent.data);
+
+    var reply_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendUpstreamReply(&resent.from, try wire.reply(&reply_buf, resent.data, .{
+        .addresses = &.{.{ 192, 0, 2, 78 }},
+    }));
+    var client_buf: [wire.max_message]u8 = undefined;
+    const answer = try vortex.recvClient(&client_buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 0xFA11), wire.id(answer));
+    try testing.expectEqual(@as(u4, wire.RCode.no_error), wire.rcode(answer));
+}
+
+test "P4.3 a late reply from the primary still answers, and the secondary's is then ignored" {
+    var vortex = try Instance.start(testing.io, testing.allocator, .{ .secondary_upstream = true });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    var query_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendQuery(wire.query(&query_buf, 0xFA21, "slow.example.com", .{}));
+
+    var primary_buf: [wire.max_message]u8 = undefined;
+    const first = try vortex.recvUpstream(&primary_buf, harness.default_timeout_ms);
+    var secondary_buf: [wire.max_message]u8 = undefined;
+    const second = try vortex.recvSecondary(&secondary_buf, attempt_timeout_ms + sweep_tick_ms + harness.default_timeout_ms);
+
+    // The primary was slow, not dead: its answer arrives after the re-send,
+    // and is still an answer.
+    var reply_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendUpstreamReply(&first.from, try wire.reply(&reply_buf, first.data, .{
+        .addresses = &.{.{ 192, 0, 2, 1 }},
+    }));
+    var client_buf: [wire.max_message]u8 = undefined;
+    const answer = try vortex.recvClient(&client_buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 0xFA21), wire.id(answer));
+    try testing.expectEqual(@as(u16, 1), wire.ancount(answer));
+
+    // The secondary answering too must not reach the client a second time.
+    var late_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendSecondaryReply(&second.from, try wire.reply(&late_buf, second.data, .{
+        .addresses = &.{ .{ 192, 0, 2, 2 }, .{ 192, 0, 2, 3 } },
+    }));
+    try vortex.expectNoClientReply(500);
+}
+
+test "P4.3 a reply from an upstream the query was never sent to is discarded" {
+    var vortex = try Instance.start(testing.io, testing.allocator, .{ .secondary_upstream = true });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    var query_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendQuery(wire.query(&query_buf, 0xFA31, "asked-once.example.com", .{}));
+
+    var primary_buf: [wire.max_message]u8 = undefined;
+    const first = try vortex.recvUpstream(&primary_buf, harness.default_timeout_ms);
+
+    // From a configured upstream, with the right proxy ID and question, but
+    // before the query was ever sent there. Configured is not enough: the
+    // dispatcher only accepts an answer from an upstream that was asked.
+    var forged_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendSecondaryReply(&first.from, try wire.reply(&forged_buf, first.data, .{
+        .addresses = &.{ .{ 6, 6, 6, 6 }, .{ 6, 6, 6, 7 } },
+    }));
+    // Well inside the attempt timeout, so this is not the re-send's window.
+    try vortex.expectNoClientReply(500);
+
+    // And rejecting it left the query in flight for the real answer.
+    var reply_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendUpstreamReply(&first.from, try wire.reply(&reply_buf, first.data, .{
+        .addresses = &.{.{ 192, 0, 2, 31 }},
+    }));
+    var client_buf: [wire.max_message]u8 = undefined;
+    const answer = try vortex.recvClient(&client_buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 0xFA31), wire.id(answer));
+    try testing.expectEqual(@as(u16, 1), wire.ancount(answer));
+}
+
+test "P4.3 consecutive timeouts mark the primary down, and new queries start on the secondary" {
+    var vortex = try Instance.start(testing.io, testing.allocator, .{ .secondary_upstream = true });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    // Three queries the primary never answers: `upstreams.down_after`. Sent
+    // together, so their attempts time out in the same window.
+    const ids = [_]u16{ 0xFA41, 0xFA42, 0xFA43 };
+    var query_buf: [wire.max_message]u8 = undefined;
+    for (ids) |qid| try vortex.sendQuery(wire.query(&query_buf, qid, "down.example.com", .{}));
+
+    var buf: [wire.max_message]u8 = undefined;
+    for (ids) |_| _ = try vortex.recvUpstream(&buf, harness.default_timeout_ms);
+    for (ids) |_| {
+        const fwd = try vortex.recvSecondary(&buf, attempt_timeout_ms + sweep_tick_ms + harness.default_timeout_ms);
+        var reply_buf: [wire.max_message]u8 = undefined;
+        try vortex.sendSecondaryReply(&fwd.from, try wire.reply(&reply_buf, fwd.data, .{}));
+    }
+    var client_buf: [wire.max_message]u8 = undefined;
+    for (ids) |_| try testing.expectEqual(@as(u4, wire.RCode.no_error), wire.rcode(try vortex.recvClient(&client_buf, harness.default_timeout_ms)));
+
+    // The next query goes straight to the secondary: no attempt wasted on a
+    // primary known to be down.
+    const started = std.Io.Clock.boot.now(testing.io);
+    try vortex.sendQuery(wire.query(&query_buf, 0xFA44, "after.example.com", .{}));
+    const fwd = try vortex.recvSecondary(&buf, harness.default_timeout_ms);
+    try testing.expect(elapsedMs(started) < attempt_timeout_ms);
+    try vortex.expectNoUpstreamQuery(200);
+    var reply_buf: [wire.max_message]u8 = undefined;
+    try vortex.sendSecondaryReply(&fwd.from, try wire.reply(&reply_buf, fwd.data, .{}));
+    try testing.expectEqual(@as(u16, 0xFA44), wire.id(try vortex.recvClient(&client_buf, harness.default_timeout_ms)));
+
+    // One line for the outage, not one per timeout.
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try vortex.signalAndWait(.TERM));
+    try testing.expectEqual(@as(usize, 1), countLines(vortex.childLog(), &.{"marked down after 3 consecutive timeouts"}));
+}
+
+test "P4.3 a TCP query fails over when the primary refuses the connection" {
+    var vortex = try Instance.start(testing.io, testing.allocator, .{ .secondary_upstream = true });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    vortex.closeUpstreamTcp();
+
+    const conn = try vortex.tcpConnect();
+    defer conn.close(testing.io);
+    var query_buf: [wire.max_message]u8 = undefined;
+    try vortex.tcpSend(conn, wire.query(&query_buf, 0xFA51, "tcp-failover.example.com", .{}));
+
+    const up = try vortex.acceptSecondaryTcp(harness.default_timeout_ms);
+    defer up.close(testing.io);
+    var up_buf: [wire.max_message]u8 = undefined;
+    const forwarded = try vortex.tcpRecv(up, &up_buf, harness.default_timeout_ms);
+    var reply_buf: [wire.max_message]u8 = undefined;
+    try vortex.tcpSend(up, try wire.reply(&reply_buf, forwarded, .{ .addresses = &.{.{ 192, 0, 2, 51 }} }));
+
+    var buf: [wire.max_message]u8 = undefined;
+    const answer = try vortex.tcpRecv(conn, &buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 0xFA51), wire.id(answer));
+    try testing.expectEqual(@as(u4, wire.RCode.no_error), wire.rcode(answer));
+}

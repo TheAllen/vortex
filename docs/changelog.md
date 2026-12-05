@@ -9,6 +9,85 @@ Newest first. Open work lives in [next_steps.md](next_steps.md).
 
 ---
 
+## Landed 2026-12-04 — P4.3: upstream failover
+
+**`VORTEX_UPSTREAM_HOST` is a list, tried in strict priority order.** `192.168.1.1, 1.1.1.1`
+sends every query to the router while it answers. Items take `VORTEX_UPSTREAM_PORT` unless they
+carry their own (`1.1.1.1:5353`, `[2606:4700::1111]:5353`). A single host means what it always
+did. Up to 8, all in the family of `VORTEX_UPSTREAM_BIND_HOST`: one socket serves them all, so
+a mismatch is now a startup error rather than a send that fails on every query. Strict
+priority over round-robin, because a home network should know from its config which resolver
+sees its queries. Decided 2026-12-04.
+
+**Failover happens inside one client query.** Each attempt gets 1.5 s. When it passes, the
+sweeper re-sends the same bytes, with the same proxy ID, to the next upstream: up to three
+attempts (0, 1.5, 3.0 s) inside the unchanged 5 s deadline. A dead primary now costs a query
+1.5 s instead of a SERVFAIL. With one upstream the re-send goes back to it, which covers a
+lost datagram. A reply is accepted from **any upstream the query was sent to**, so a slow
+primary answering after the re-send is still an answer. A reply from a configured upstream
+that was never asked is discarded, like a forgery.
+
+**What it took.** `PendingQuery` now keeps a copy of the query, stamped with its proxy ID,
+plus `upstream`, `tried`, `attempts` and `retry_at`. The table owns the copy: duped before the
+lock in `appendQuery`, freed whenever the entry leaves. `dueRetries` copies out the due
+entries, so re-sends happen without holding the lock. `noteResend` reschedules the entry
+**before** the send, so a fast reply already comes from an upstream in `tried`. The sweeper
+ticks every 250 ms instead of every second, so an attempt times out within a quarter second
+of its 1.5 s. Its log lines and idle-TCP check still run once a second. A failed upstream send
+no longer drops the query. It is an attempt that will time out and be re-sent.
+
+**Health comes from timeouts, not probes** (`utils/upstreams.zig`, pure and socket-free). Three
+consecutive timeouts mark an upstream down for 30 s, and new queries start on the next one.
+When the 30 s pass, the next query is the probe. A reply brings the upstream back (`info`:
+"answering again"), and a timeout marks it down again at once, because its count was never
+reset. Each outage is logged once at `warn`. The `stats` event gained `retried`, a count
+that climbs when an upstream is dropping queries even while every query still gets answered.
+A single upstream is never marked down: there is nowhere else for its traffic to go.
+
+**Upstream SERVFAIL is relayed, not retried.** It is often legitimate (broken DNSSEC), and a
+second resolver would usually just double the wait for the same answer. Decided 2026-12-04.
+
+**TCP fails over on errors, not on hangs.** `tcpForward` tries each upstream once in `pick`
+order, moving on after a refused connection or a bad reply. `std.Io` streams have no timeout,
+so an upstream that accepts and never answers still holds the connection until the 10 s idle
+cancel. TCP outcomes do not feed health: an upstream that refuses only TCP is still a working
+UDP resolver.
+
+**Tests:** 12 unit tests, plus a `refAllDecls` guard (list parsing in every form and every rejection, family check,
+`pick`'s four-tier order, down/probe/recovery, single upstream never down, `indexOf`, the
+attempt schedule fitting the deadline, the table's stamped copy and its freeing,
+`dueRetries`/`noteResend`, settings) and 6 integration cases against a real child with two
+fake upstreams:
+- a silent primary fails over to the secondary inside one query, with identical bytes, no
+  earlier than the attempt timeout and well before the deadline
+- with one upstream, an unanswered attempt is re-sent to it
+- a late reply from the primary still answers, and the secondary's then reaches no one
+- a reply from an upstream never asked is discarded, and the real answer still lands
+- three timeouts mark the primary down, the next query goes straight to the secondary, and
+  the outage is logged exactly once
+- a TCP query fails over when the primary refuses the connection
+
+*270/270 — 214 unit, 56 integration*, on Zig 0.16.0 and 0.17.1. The existing 50 cases pass
+unchanged with re-sends going to their single fake upstream.
+
+**Mutation-checked: 8 mutations, 8 killed**, each run against the full suite and reverted:
+
+| Rule broken | Killed by |
+|---|---|
+| No re-send is ever scheduled | the schedule unit test and four integration cases |
+| The dispatcher accepts a reply from any configured upstream | the never-asked case |
+| Nothing is ever marked down | the health unit test and the marked-down case (the first form of this mutation did not compile; rerun as `count < 1000`) |
+| `pick` ignores health | both `pick` unit tests and the marked-down case |
+| TCP tries only the primary | the TCP case |
+| Only the latest attempt's upstream may answer | the late-reply case |
+| The stored copy is not stamped with the proxy ID | two table unit tests and three integration cases |
+| The timeout behind a re-send is not counted | the marked-down case |
+
+**Not done here:** configurable timings (P2.1), a TCP hang timeout, per-upstream counters, and
+DoT/DoH (P3.7). Not yet run against real upstreams. That belongs with step 1, the live host.
+
+---
+
 ## Landed 2026-11-22 — P2.3 phase 2: the per-query record and counters
 
 **Every query now gets exactly one record, with real fields.**

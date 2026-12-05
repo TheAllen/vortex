@@ -19,8 +19,8 @@
 //! lives for the whole process. `Settings` therefore owns nothing and has no
 //! `deinit` — but it must not outlive the map it was loaded from.
 //!
-//! Not yet covered here (see next_steps.md P2.1): CLI flags, multiple upstreams,
-//! timeouts, and negative-cache TTL. Each is one field plus one line in
+//! Not yet covered here (see next_steps.md P2.1): CLI flags, timeouts, and
+//! negative-cache TTL. Each is one field plus one line in
 //! `fromEnviron` once the code it configures can accept a runtime value.
 //! Fail-open-vs-closed used to be on that list; P2.2 built the consumer, and it
 //! is `blocklist_on_failure` below.
@@ -31,6 +31,7 @@ const std = @import("std");
 const obs_log = @import("obs/log.zig");
 const AllowedClients = @import("utils/allowed_clients.zig").AllowedClients;
 const BlockResponse = @import("dns/blocked_response.zig").Strategy;
+const UpstreamList = @import("utils/upstreams.zig").List;
 
 const Environ = std.process.Environ;
 
@@ -113,9 +114,11 @@ pub const Settings = struct {
     listen_host: []const u8,
     listen_port: u16,
 
-    /// Upstream resolver queries are forwarded to.
-    upstream_host: []const u8,
-    upstream_port: u16,
+    /// Upstream resolvers queries are forwarded to, in priority order (P4.3);
+    /// see [utils/upstreams.zig](utils/upstreams.zig). From
+    /// `VORTEX_UPSTREAM_HOST`, a comma-separated list, with
+    /// `VORTEX_UPSTREAM_PORT` as the port of every item that names none.
+    upstreams: UpstreamList,
 
     /// Local address the shared upstream socket binds to. Port 0 means "let the
     /// OS pick an ephemeral port", which is what you want unless you are
@@ -220,8 +223,7 @@ pub const Settings = struct {
         .listen_host = "127.0.0.1",
         .listen_port = 5354,
 
-        .upstream_host = "192.168.1.1",
-        .upstream_port = 53,
+        .upstreams = .one(.{ .ip4 = .{ .bytes = .{ 192, 168, 1, 1 }, .port = 53 } }),
 
         .upstream_bind_host = "0.0.0.0",
         .upstream_bind_port = 0,
@@ -303,6 +305,9 @@ pub const Settings = struct {
         /// A variable that no longer exists under that name is still set. See
         /// `renamed`.
         RenamedSetting,
+        /// `VORTEX_UPSTREAM_HOST` had an item that isn't an address or one with
+        /// a port, held more than `max_upstreams`, or held none.
+        InvalidUpstream,
     };
 
     /// Variables that were renamed, and what to say when one turns up.
@@ -334,8 +339,7 @@ pub const Settings = struct {
             .listen_host = envStr(environ, "VORTEX_LISTEN_HOST", defaults.listen_host),
             .listen_port = try envPort(environ, "VORTEX_LISTEN_PORT", defaults.listen_port),
 
-            .upstream_host = envStr(environ, "VORTEX_UPSTREAM_HOST", defaults.upstream_host),
-            .upstream_port = try envPort(environ, "VORTEX_UPSTREAM_PORT", defaults.upstream_port),
+            .upstreams = try envUpstreams(environ),
 
             .upstream_bind_host = envStr(environ, "VORTEX_UPSTREAM_BIND_HOST", defaults.upstream_bind_host),
             .upstream_bind_port = try envPort(environ, "VORTEX_UPSTREAM_BIND_PORT", defaults.upstream_bind_port),
@@ -436,6 +440,35 @@ pub const Settings = struct {
                 error.EmptyList => log.err("{s}: '{s}' lists no clients at all", .{ key, raw }),
             }
             return error.InvalidAllowClients;
+        };
+    }
+
+    /// The default port applies to every item without its own, and is read
+    /// first so a bad one is reported as itself. Fail-loud like the rest: an
+    /// upstream list that quietly lost an item would fail over to nothing.
+    fn envUpstreams(environ: *const Environ.Map) ParseError!UpstreamList {
+        const default_port = try envPort(environ, "VORTEX_UPSTREAM_PORT", 53);
+        const key = "VORTEX_UPSTREAM_HOST";
+        const raw = environ.get(key) orelse "";
+        if (raw.len == 0) {
+            var list = defaults.upstreams;
+            list.addrs[0].setPort(default_port);
+            return list;
+        }
+        var bad: []const u8 = raw;
+        return UpstreamList.parse(raw, default_port, &bad) catch |err| {
+            switch (err) {
+                error.InvalidUpstream => log.err(
+                    "{s}: '{s}' is not an IP address, ipv4:port or [ipv6]:port",
+                    .{ key, bad },
+                ),
+                error.TooManyUpstreams => log.err(
+                    "{s}: more than {d} upstreams",
+                    .{ key, @import("utils/upstreams.zig").max_upstreams },
+                ),
+                error.EmptyList => log.err("{s}: '{s}' lists no upstreams", .{ key, raw }),
+            }
+            return error.InvalidUpstream;
         };
     }
 
@@ -744,7 +777,8 @@ test "fromEnviron falls back to defaults and rejects a bad port" {
     try testing.expectEqualStrings("0.0.0.0", cfg.listen_host);
     try testing.expectEqual(@as(u16, 53), cfg.listen_port);
     // Untouched keys still come from defaults.
-    try testing.expectEqualStrings(Settings.defaults.upstream_host, cfg.upstream_host);
+    try testing.expect(cfg.upstreams.addrs[0].eql(&Settings.defaults.upstreams.addrs[0]));
+    try testing.expectEqual(@as(u8, 1), cfg.upstreams.len);
 
     // A typo'd port is fatal, not silently defaulted.
     try map.put("VORTEX_LISTEN_PORT", "535e");
@@ -970,6 +1004,37 @@ test "fromEnviron reads block_response, defaulting to null_ip" {
     // A typo is a startup error, never a silent fall back to the default.
     try map.put("VORTEX_BLOCK_RESPONSE", "0.0.0.0");
     try testing.expectError(error.InvalidBlockResponse, Settings.fromEnviron(&map));
+}
+
+test "fromEnviron reads the upstream list, with UPSTREAM_PORT as the default port" {
+    var map = Environ.Map.init(testing.allocator);
+    defer map.deinit();
+
+    // A single host, as every pre-P4.3 config has, means what it always did.
+    try map.put("VORTEX_UPSTREAM_HOST", "1.1.1.1");
+    try map.put("VORTEX_UPSTREAM_PORT", "5300");
+    var cfg = try Settings.fromEnviron(&map);
+    try testing.expectEqual(@as(u8, 1), cfg.upstreams.len);
+    try testing.expectEqual(@as(u16, 5300), cfg.upstreams.addrs[0].getPort());
+
+    // The port applies to the default host too.
+    try map.put("VORTEX_UPSTREAM_HOST", "");
+    cfg = try Settings.fromEnviron(&map);
+    try testing.expectEqual(@as(u16, 5300), cfg.upstreams.addrs[0].getPort());
+    try testing.expect(cfg.upstreams.addrs[0] == .ip4);
+
+    // A list, where only items without a port of their own take the default.
+    try map.put("VORTEX_UPSTREAM_HOST", "192.168.1.1, 9.9.9.9:53");
+    cfg = try Settings.fromEnviron(&map);
+    try testing.expectEqual(@as(u8, 2), cfg.upstreams.len);
+    try testing.expectEqual(@as(u16, 5300), cfg.upstreams.addrs[0].getPort());
+    try testing.expectEqual(@as(u16, 53), cfg.upstreams.addrs[1].getPort());
+
+    // A hostname is not an address: refused, not dropped from the list.
+    try map.put("VORTEX_UPSTREAM_HOST", "192.168.1.1,dns.quad9.net");
+    try testing.expectError(error.InvalidUpstream, Settings.fromEnviron(&map));
+    try map.put("VORTEX_UPSTREAM_HOST", ",");
+    try testing.expectError(error.InvalidUpstream, Settings.fromEnviron(&map));
 }
 
 // One line of guard per container. `refAllDecls` is shallow and 0.16.0 has no

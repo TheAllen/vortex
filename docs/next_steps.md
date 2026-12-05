@@ -269,9 +269,9 @@ process itself.
      unblocked. The old `_URL` names are a fatal error naming the replacement rather than a
      silent fall back to the default list.
    - **Still to do:** `std.process.args` for CLI flags (highest precedence, above process
-     env), multiple upstreams (P4.3), and the two remaining knobs whose
-     *consumers* can't take a runtime value yet — **timeouts** (the 5 s deadline and 1 s sweep
-     cadence, now unblocked) and **negative-cache TTL** (needs `Authority`'s comptime fields
+     env), and the two remaining knobs whose
+     *consumers* can't take a runtime value yet — **timeouts** (the 5 s deadline, the 1.5 s
+     attempt timeout and the 30 s down period, all constants in `utils/upstreams.zig`) and **negative-cache TTL** (needs `Authority`'s comptime fields
      un-`comptime`d, see Housekeeping). Each is one struct field plus one line in
      `fromEnviron` once its consumer is ready. *(Fail-open vs fail-closed was the third; P2.2
      built the consumer and it shipped 2026-09-13.)*
@@ -642,9 +642,14 @@ real sinkhole (the Pi-hole / AdGuard Home / Unbound-`local-zone` feature class).
 
   Decide a default, make it configurable, and branch on `qtype` (A vs AAAA vs everything
   else). The `rcode` parameter on `blocked_response.build` is the door in.
-- **P4.3 — upstream timeout & failover.** A single upstream with no explicit per-query timeout
-  (the sweeper's 5 s is the only bound) and no secondary. Production forwarders round-robin
-  or fail over to a second upstream on timeout/SERVFAIL, and surface upstream health.
+- ~~**P4.3 — upstream timeout & failover.**~~ **Done 2026-12-04**: `VORTEX_UPSTREAM_HOST` takes a
+  list in strict priority order; a 1.5 s attempt timeout re-sends the query to the next
+  upstream inside the 5 s deadline; three consecutive timeouts mark an upstream down for 30 s;
+  upstream SERVFAIL is relayed, not retried. See
+  [changelog.md](changelog.md#landed-2026-12-04--p43-upstream-failover). **Residue:** TCP fails
+  over on errors but not on a hang (no stream timeout in `std.Io`); the timing constants are
+  not configurable (P2.1); upstream health is visible only as log lines and the `retried`
+  count, not per upstream.
 - **P4.4 — local custom records / conditional forwarding.** The staple sinkhole features beyond
   blocking: local A/PTR records (name your LAN devices), CNAME/host overrides, and
   split-horizon / conditional forwarding (send `*.internal` to a different upstream).
@@ -768,9 +773,10 @@ traffic can now be read from the log: `scope=stats` at `info`, `scope=query` at 
 default is `null_ip`, decided without step 1's real traffic. If devices misbehave on
 `0.0.0.0`, `VORTEX_BLOCK_RESPONSE=nodata` is the first thing to try.
 
-**5. P4.3 upstream timeout and failover.** A per-query timeout and a second upstream, so
-one bad upstream does not take DNS down for the house. Leads naturally toward P3.7
-(multiple upstreams / DoT / DoH).
+**5. ~~P4.3 upstream timeout and failover.~~** ✅ 2026-12-04. A per-attempt timeout and an
+ordered upstream list, so one bad upstream does not take DNS down for the house. Step 1
+should list a second upstream and check a failover against a real one. Leads toward P3.7
+(DoT / DoH).
 
 **Then, by appetite:**
 - **P4.4 local records / conditional forwarding** — names for LAN devices, the most-asked

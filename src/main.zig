@@ -28,6 +28,8 @@ const Gate = @import("utils/allowed_clients.zig").Gate;
 const signals = @import("utils/signals.zig");
 const query_event = @import("obs/query_event.zig");
 const Name = @import("dns/name_reader.zig").Name;
+const upstreams_mod = @import("utils/upstreams.zig");
+const Upstreams = upstreams_mod.Upstreams;
 
 /// Every `std.log.*` call in the process — ours and the standard library's —
 /// renders through [obs/log.zig](obs/log.zig).
@@ -86,6 +88,16 @@ fn initSockets(io: std.Io, cfg: Settings) !struct {
         cfg.upstream_bind_host,
         cfg.upstream_bind_port,
     );
+    // One socket serves every upstream, and it can only reach its own family:
+    // a mismatched upstream would fail every send, and so every failover to it.
+    const family: std.Io.net.IpAddress.Family = local_upstream_addr;
+    if (!cfg.upstreams.allIn(family)) {
+        std.log.err("every VORTEX_UPSTREAM_HOST entry must be {s}, the family of VORTEX_UPSTREAM_BIND_HOST={s}", .{
+            if (family == .ip4) "IPv4" else "IPv6",
+            cfg.upstream_bind_host,
+        });
+        return error.UpstreamFamilyMismatch;
+    }
     const upstream_socket: std.Io.net.Socket = try addrBind(io, &local_upstream_addr, "upstream socket");
 
     return .{
@@ -148,6 +160,11 @@ fn emitLocal(io: std.Io, meta: Meta, qname: []const u8, qtype: u16, verdict: que
 /// The current `boot` time, which every latency is measured on.
 fn bootNow(io: std.Io) i96 {
     return std.Io.Timestamp.now(io, std.Io.Clock.boot).nanoseconds;
+}
+
+/// `bootNow` as the `i64` the pending table and upstream health store.
+fn bootNs(io: std.Io) i64 {
+    return @intCast(bootNow(io));
 }
 
 /// Validates a query and decides its fate: drop, answer locally, or forward.
@@ -333,8 +350,10 @@ fn handleQuery(
     }
 }
 
-/// Sends a query upstream over the shared UDP socket; `dispatcherLoop` relays
-/// the reply and the sweeper SERVFAILs it if none comes.
+/// Sends a query to the first healthy upstream over the shared UDP socket;
+/// `dispatcherLoop` relays the reply. If none comes, the sweeper re-sends it to
+/// the next upstream after each attempt's timeout, and SERVFAILs it at the
+/// deadline (P4.3).
 fn forwardUdp(
     io: std.Io,
     ctx: *const Context,
@@ -347,13 +366,20 @@ fn forwardUdp(
     const question_len: u16 = @intCast(f.q_end - 12);
     const question_hash = pending_table_mod.hashQuestion(ctx.question_seed, data, question_len).?;
 
+    const now = bootNs(io);
+    const first = ctx.upstreams.pick(0, now);
     const proxy_id = ctx.pending_table.appendQuery(.{
         .client_id = f.client_id,
         .client_addr = incoming_addr,
         .question_hash = question_hash,
         .question_len = question_len,
         .edns = f.class,
-        .expires_at = @intCast(std.Io.Timestamp.now(io, std.Io.Clock.boot).nanoseconds + 5 * std.time.ns_per_s),
+        .expires_at = now + upstreams_mod.query_deadline_ns,
+        .query = data,
+        .upstream = first,
+        .tried = upstreams_mod.bit(first),
+        .attempts = 1,
+        .retry_at = upstreams_mod.retryAt(1, now),
         .started_ns = f.started_ns,
         .qname = f.qname,
         .qtype = f.qtype,
@@ -375,13 +401,12 @@ fn forwardUdp(
     };
     std.mem.writeInt(u16, data[0..2], proxy_id, .big);
 
-    ctx.upstream_socket.send(io, &ctx.upstream_addr, data) catch |err| switch (err) {
+    ctx.upstream_socket.send(io, ctx.upstreams.addr(first), data) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => {
-            _ = ctx.pending_table.complete(proxy_id);
-            std.log.err("upstream send query failed: {s}", .{@errorName(err)});
-            query_event.countDropped();
-        },
+        // The entry stays: a send that failed is an attempt that will time
+        // out, and the sweeper re-sends it to the next upstream like any
+        // other. Before P4.3 the query was dropped here, unanswered.
+        else => std.log.warn("upstream send to {f} failed: {s}", .{ ctx.upstreams.addr(first).*, @errorName(err) }),
     };
 }
 
@@ -457,7 +482,7 @@ fn dispatcherLoop(io: std.Io, ctx: *const Context) std.Io.Cancelable!void {
             },
         };
         if (reply_msg.data.len < 12) continue;
-        if (!ctx.upstream_addr.eql(&reply_msg.from)) continue;
+        const from = ctx.upstreams.indexOf(&reply_msg.from) orelse continue;
 
         const proxy_id = std.mem.readInt(u16, reply_msg.data[0..2], .big);
 
@@ -470,6 +495,14 @@ fn dispatcherLoop(io: std.Io, ctx: *const Context) std.Io.Cancelable!void {
             std.log.debug("orphan response id={x}", .{proxy_id});
             continue;
         };
+
+        // A configured upstream this query was never sent to cannot be
+        // answering it, whatever the ID says. Any upstream it *was* sent to
+        // can: a slow one answering after the re-send still has the answer.
+        if (pending.tried & upstreams_mod.bit(from) == 0) {
+            std.log.debug("reply id={x} from {f}, which was never asked", .{ proxy_id, reply_msg.from });
+            continue;
+        }
 
         // The upstream echoes the question verbatim, so a genuine reply carries
         // the same bytes at the same offset. On top of the random proxy ID and
@@ -494,6 +527,10 @@ fn dispatcherLoop(io: std.Io, ctx: *const Context) std.Io.Cancelable!void {
             std.log.debug("reply id={x} arrived after its deadline", .{proxy_id});
             continue;
         };
+
+        if (ctx.upstreams.recordSuccess(from)) {
+            std.log.info("upstream {f} is answering again", .{ctx.upstreams.addr(from).*});
+        }
 
         // Store before the transaction ID is rewritten, so the entry holds
         // upstream's bytes rather than one client's view of them.
@@ -650,15 +687,50 @@ fn tcpConnection(io: std.Io, ctx: *const Context, stream: std.Io.net.Stream, slo
     }
 }
 
-/// Forwards one query to upstream over a fresh TCP connection and reads the
-/// reply into `out`.
+/// Forwards one query over TCP, trying each upstream once in `pick` order
+/// until one answers (P4.3).
+///
+/// Fails over on an error, such as a refused connection or a bad reply, but
+/// not on a hang: `std.Io` streams have no timeout, so an upstream that accepts
+/// and never answers holds the connection until the sweeper's idle cancel ends
+/// it. TCP outcomes are deliberately not fed into upstream health, which is
+/// learned from UDP: an upstream that only refuses TCP is still a working UDP
+/// resolver, and it is UDP that carries nearly every query.
+fn tcpForward(io: std.Io, ctx: *const Context, query: []const u8, out: []u8, f: Forward) ![]u8 {
+    var tried: upstreams_mod.Mask = 0;
+    var last_err: anyerror = error.NoUpstream;
+    var k: u8 = 0;
+    while (k < ctx.upstreams.len()) : (k += 1) {
+        const i = ctx.upstreams.pick(tried, bootNs(io));
+        tried |= upstreams_mod.bit(i);
+        return tcpForwardTo(io, ctx, ctx.upstreams.addr(i), query, out, f) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                std.log.debug("tcp upstream {f}: {s}", .{ ctx.upstreams.addr(i).*, @errorName(err) });
+                last_err = err;
+                continue;
+            },
+        };
+    }
+    return last_err;
+}
+
+/// Forwards one query to `upstream_addr` over a fresh TCP connection and reads
+/// the reply into `out`.
 ///
 /// No `PendingTable`: the connection itself pairs the reply with the query,
 /// and an off-path attacker cannot inject into an established TCP stream the
 /// way they can race a UDP reply. The ID and question are still checked — a
 /// confused upstream is not only an attacker's problem.
-fn tcpForward(io: std.Io, ctx: *const Context, query: []const u8, out: []u8, f: Forward) ![]u8 {
-    const upstream = try ctx.upstream_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+fn tcpForwardTo(
+    io: std.Io,
+    ctx: *const Context,
+    upstream_addr: *const std.Io.net.IpAddress,
+    query: []const u8,
+    out: []u8,
+    f: Forward,
+) ![]u8 {
+    const upstream = try upstream_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
     defer upstream.close(io);
 
     var len_bytes: [2]u8 = undefined;
@@ -697,32 +769,54 @@ fn streamError(cause: anytype) anyerror {
     return error.EndOfStream;
 }
 
+/// An attempt sent to upstream `i` timed out. Logs the outage once, when it
+/// starts, rather than once per timeout.
+fn noteTimeout(ctx: *const Context, i: u8, now: i64) void {
+    switch (ctx.upstreams.recordTimeout(i, now)) {
+        .none => {},
+        .marked_down => std.log.warn("upstream {f} marked down after {d} consecutive timeouts; trying it again in {d}s", .{
+            ctx.upstreams.addr(i).*,
+            upstreams_mod.down_after,
+            @divTrunc(upstreams_mod.down_for_ns, std.time.ns_per_s),
+        }),
+    }
+}
+
+/// How often the sweeper wakes. Its finest-grained job, re-sending a query
+/// whose attempt timed out (P4.3), sets the pace: an attempt times out within
+/// one tick of its deadline.
+const sweep_tick_ms = 250;
+const sweep_ticks_per_s = 1000 / sweep_tick_ms;
+
 fn sweeperLoop(io: std.Io, ctx: *const Context) std.Io.Cancelable!void {
     const gpa = ctx.gpa;
     // Reused across sweeps so the steady state allocates nothing: the common
-    // case is an empty list once per second.
+    // case is an empty list four times a second.
     var evicted: std.ArrayList(PendingQuery) = .empty;
     defer evicted.deinit(gpa);
+    var retries: pending_table_mod.Retries = .{};
+    defer retries.deinit(gpa);
 
     // The cache rides this loop rather than getting a coroutine of its own, but
-    // not at the same cadence: pending queries need a 1 s tick because a client
-    // is waiting on the SERVFAIL, whereas an expired cache entry is already
-    // inert — `get` treats it as a miss — so sweeping it is only about
-    // reclaiming memory. Every 30th tick keeps a full walk of a 10k-entry map
-    // off the once-a-second path.
-    const cache_sweep_ticks = 30;
+    // not at the same cadence: pending queries need a fine tick because a
+    // client is waiting on the re-send or the SERVFAIL, whereas an expired
+    // cache entry is already inert — `get` treats it as a miss — so sweeping it
+    // is only about reclaiming memory. Every 30 s keeps a full walk of a
+    // 10k-entry map off the fast path.
+    const cache_sweep_ticks = 30 * sweep_ticks_per_s;
     // The P2.3 counters, once a minute, at `info`.
-    const stats_ticks = 60;
+    const stats_secs = 60;
+    const stats_ticks = stats_secs * sweep_ticks_per_s;
     var tick: usize = 0;
 
     while (true) {
         // A relative sleep on the settable wall clock would stutter or race
         // ahead whenever NTP adjusts it; the sweep cadence should track the same
         // monotonic clock the deadlines are measured on.
-        try io.sleep(std.Io.Duration.fromSeconds(1), std.Io.Clock.boot);
+        try io.sleep(std.Io.Duration.fromMilliseconds(sweep_tick_ms), std.Io.Clock.boot);
 
         tick +%= 1;
-        if (tick % stats_ticks == 0) query_event.logSnapshot(query_event.take(), stats_ticks);
+        if (tick % stats_ticks == 0) query_event.logSnapshot(query_event.take(), stats_secs);
         if (tick % cache_sweep_ticks == 0) {
             if (ctx.cache) |cache| {
                 const now: i64 = @intCast(std.Io.Timestamp.now(io, std.Io.Clock.boot).nanoseconds);
@@ -731,40 +825,24 @@ fn sweeperLoop(io: std.Io, ctx: *const Context) std.Io.Cancelable!void {
             }
         }
 
-        // One line per tick, not per refusal: see `PendingTable.takeShed`.
-        const shed = ctx.pending_table.takeShed();
-        if (shed > 0) std.log.warn("shed {d} queries: pending table full (VORTEX_MAX_PENDING={d})", .{
-            shed,
-            ctx.pending_table.max_pending,
-        });
+        try resendDue(io, ctx, &retries);
 
-        // Same once-a-tick shape as the shed count, for the same reason. The
-        // address is there so an operator can spot a LAN client the list
-        // misses, such as one querying from a global IPv6 address.
-        const denied = ctx.client_gate.takeDenied(io);
-        if (denied.count > 0) if (denied.last) |last| std.log.warn(
-            "denied {d} queries or connections from outside VORTEX_ALLOW_CLIENTS, most recently from {f}",
-            .{ denied.count, last },
-        );
-
-        // TCP connections ride the same tick: a connection that has not
-        // completed a message in `tcp_idle_ns` is cancelled, which is the only
-        // way to end a blocked read — `std.Io` streams have no read timeout.
-        if (ctx.tcp) |tcp| {
-            const now: i64 = @intCast(std.Io.Timestamp.now(io, std.Io.Clock.boot).nanoseconds);
-            const ended = tcp.conns.cancelIdle(io, now, tcp_idle_ns);
-            if (ended > 0) std.log.debug("tcp: closed {d} idle connections", .{ended});
-        }
+        // The rest is once a second: the log lines are rate limits, and the
+        // idle timeout is seconds long.
+        if (tick % sweep_ticks_per_s == 0) onceASecond(io, ctx);
 
         evicted.clearRetainingCapacity();
         ctx.pending_table.sweepExpiredQueries(&evicted);
         if (evicted.items.len == 0) continue;
 
-        // The upstream never answered inside the deadline. Until now the client
+        // No upstream answered inside the deadline. Until now the client
         // got nothing at all and had to wait out its own timeout; SERVFAIL lets
         // it fail fast and move to its next configured resolver.
         std.log.debug("sweeping {d} timed-out queries", .{evicted.items.len});
+        const now = bootNs(io);
         for (evicted.items) |*entry| {
+            // The last attempt timed out too, and counts like any other.
+            noteTimeout(ctx, entry.upstream, now);
             query_event.emit(io, .{
                 .client = entry.client_addr,
                 .transport = .udp,
@@ -783,6 +861,56 @@ fn sweeperLoop(io: std.Io, ctx: *const Context) std.Io.Cancelable!void {
                 }),
             };
         }
+    }
+}
+
+/// Re-sends every query whose attempt has timed out to the upstream `pick`
+/// chooses next (P4.3). Same bytes, same proxy ID: a reply to either attempt
+/// answers the query.
+fn resendDue(io: std.Io, ctx: *const Context, retries: *pending_table_mod.Retries) std.Io.Cancelable!void {
+    const now = bootNs(io);
+    retries.clearRetainingCapacity();
+    ctx.pending_table.dueRetries(now, retries);
+    for (retries.items.items) |r| {
+        const next = ctx.upstreams.pick(r.tried, now);
+        const attempt = r.attempts +| 1;
+        // Gone means answered since the copy was taken: neither a timeout to
+        // count nor a query to send.
+        if (!ctx.pending_table.noteResend(r.proxy_id, next, upstreams_mod.retryAt(attempt, now))) continue;
+        noteTimeout(ctx, r.upstream, now);
+        query_event.countRetried();
+        upstream_log.debug("re-sending id={x} to {f}, attempt {d}", .{ r.proxy_id, ctx.upstreams.addr(next).*, attempt });
+        ctx.upstream_socket.send(io, ctx.upstreams.addr(next), retries.query(r)) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => std.log.warn("upstream send to {f} failed: {s}", .{ ctx.upstreams.addr(next).*, @errorName(err) }),
+        };
+    }
+}
+
+/// The sweeper's jobs that run once a second rather than every tick.
+fn onceASecond(io: std.Io, ctx: *const Context) void {
+    // One line per second, not per refusal: see `PendingTable.takeShed`.
+    const shed = ctx.pending_table.takeShed();
+    if (shed > 0) std.log.warn("shed {d} queries: pending table full (VORTEX_MAX_PENDING={d})", .{
+        shed,
+        ctx.pending_table.max_pending,
+    });
+
+    // Same once-a-second shape as the shed count, for the same reason. The
+    // address is there so an operator can spot a LAN client the list misses,
+    // such as one querying from a global IPv6 address.
+    const denied = ctx.client_gate.takeDenied(io);
+    if (denied.count > 0) if (denied.last) |last| std.log.warn(
+        "denied {d} queries or connections from outside VORTEX_ALLOW_CLIENTS, most recently from {f}",
+        .{ denied.count, last },
+    );
+
+    // A TCP connection that has not completed a message in `tcp_idle_ns` is
+    // cancelled, which is the only way to end a blocked read — `std.Io`
+    // streams have no read timeout.
+    if (ctx.tcp) |tcp| {
+        const ended = tcp.conns.cancelIdle(io, bootNs(io), tcp_idle_ns);
+        if (ended > 0) std.log.debug("tcp: closed {d} idle connections", .{ended});
     }
 }
 
@@ -1205,7 +1333,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (tcp_conns) |*conns| conns.cancelAll(io);
     const tcp: ?Tcp = if (tcp_enabled) .{ .server = &tcp_server.?, .conns = &tcp_conns.? } else null;
 
-    const upstream_addr = try initIpAddress(cfg.upstream_host, cfg.upstream_port);
+    var upstreams: Upstreams = .init(cfg.upstreams);
 
     var http_client: std.http.Client = .{
         .io = io,
@@ -1269,7 +1397,7 @@ pub fn main(init: std.process.Init) !void {
     var ctx = Context.init(
         &client_socket,
         &upstream_socket,
-        upstream_addr,
+        &upstreams,
         &pending_table,
         &policy,
         cache_ptr,
@@ -1299,9 +1427,13 @@ pub fn main(init: std.process.Init) !void {
     if (ctx.tcp != null) try spawnLoop(&group, io, &ctx, "tcp accept", tcpAcceptLoop);
 
     // `{f}`, not host:port, so an IPv6 listener reads `[::]:53` rather than `:::53`.
-    std.log.info("listening={f} upstream={f} handler_threads={d} tcp_conns={d} edns_udp_size={d} block_response={s}", .{
+    // Every upstream, comma-separated in priority order, as configured.
+    var upstream_buf: [upstreams_mod.max_upstreams * 56]u8 = undefined;
+    var upstream_w: std.Io.Writer = .fixed(&upstream_buf);
+    for (cfg.upstreams.slice(), 0..) |a, i| upstream_w.print("{s}{f}", .{ if (i == 0) "" else ",", a }) catch break;
+    std.log.info("listening={f} upstream={s} handler_threads={d} tcp_conns={d} edns_udp_size={d} block_response={s}", .{
         listen_addr,
-        upstream_addr,
+        upstream_w.buffered(),
         handler_threads,
         cfg.max_tcp_conns,
         ctx.edns_udp_size,
@@ -1424,6 +1556,7 @@ test {
     _ = @import("blocklist/suffix_blocklist.zig");
     _ = @import("blocklist/policy.zig");
     _ = @import("utils/pending_table.zig");
+    _ = @import("utils/upstreams.zig");
     _ = @import("utils/conn_table.zig");
     _ = @import("utils/allowed_clients.zig");
     _ = @import("utils/signals.zig");

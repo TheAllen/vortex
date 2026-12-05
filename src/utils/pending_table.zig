@@ -2,6 +2,7 @@ const std = @import("std");
 
 const edns = @import("../dns/edns.zig");
 const Name = @import("../dns/name_reader.zig").Name;
+const upstreams = @import("upstreams.zig");
 
 pub const PendingQuery = struct {
     client_id: u16,
@@ -38,6 +39,25 @@ pub const PendingQuery = struct {
     /// correctly treated as long dead.
     expires_at: i64,
 
+    /// The query as sent, proxy ID included, so the sweeper can re-send it to
+    /// another upstream when an attempt times out (P4.3). `appendQuery` stores
+    /// its own copy and the table frees it whenever the entry leaves, so an
+    /// entry handed back by `complete` or a sweep carries an empty slice. The
+    /// caller's buffer is never kept.
+    query: []const u8 = &.{},
+    /// The upstream the latest attempt went to, and every one this query has
+    /// been sent to. The dispatcher accepts a reply from any upstream in
+    /// `tried`: a slow first upstream answering after the re-send is still an
+    /// answer.
+    upstream: u8 = 0,
+    tried: upstreams.Mask = 1,
+    /// Sends so far, the first included.
+    attempts: u8 = 1,
+    /// When the latest attempt gives up and the sweeper re-sends, on the same
+    /// clock as `expires_at`. Defaults to never, which is a query that only
+    /// the deadline ends.
+    retry_at: i64 = std.math.maxInt(i64),
+
     /// For the query's record, written when the reply arrives or the deadline
     /// passes (P2.3). Defaulted, so a test building an entry need not care.
     started_ns: i96 = 0,
@@ -52,6 +72,41 @@ pub const PendingQuery = struct {
 /// attacker forging a reply must already guess the 16-bit proxy ID and spoof the
 /// upstream's source address; a fixed seed would additionally let them
 /// precompute a colliding question offline, and a random one costs nothing.
+/// Queries whose attempt has timed out, copied out of the table by
+/// `dueRetries` so the sweeper can re-send them without holding the lock.
+///
+/// Copies rather than slices into the entries: the dispatcher may complete an
+/// entry, and free its bytes, the moment the lock is released.
+pub const Retries = struct {
+    items: std.ArrayList(Item) = .empty,
+    /// Every item's query bytes, back to back.
+    bytes: std.ArrayList(u8) = .empty,
+
+    pub const Item = struct {
+        proxy_id: u16,
+        /// Where the attempt that timed out was sent.
+        upstream: u8,
+        tried: upstreams.Mask,
+        attempts: u8,
+        start: usize,
+        len: usize,
+    };
+
+    pub fn query(self: *const Retries, item: Item) []const u8 {
+        return self.bytes.items[item.start..][0..item.len];
+    }
+
+    pub fn clearRetainingCapacity(self: *Retries) void {
+        self.items.clearRetainingCapacity();
+        self.bytes.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *Retries, gpa: std.mem.Allocator) void {
+        self.items.deinit(gpa);
+        self.bytes.deinit(gpa);
+    }
+};
+
 pub fn hashQuestion(seed: u64, msg: []const u8, question_len: u16) ?u64 {
     const end = 12 + @as(usize, question_len);
     if (msg.len < end) return null;
@@ -89,7 +144,17 @@ pub const PendingTable = struct {
     }
 
     pub fn deinit(self: *PendingTable) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |q| self.gpa.free(q.query);
         self.map.deinit();
+    }
+
+    /// Frees an entry's copy of its query on the way out of the table.
+    fn release(self: *PendingTable, q: PendingQuery) PendingQuery {
+        self.gpa.free(q.query);
+        var out = q;
+        out.query = &.{};
+        return out;
     }
 
     /// Appends a query to the pending table and generate a random u16 integer value
@@ -100,7 +165,16 @@ pub const PendingTable = struct {
     /// table cheap: the old guard only fired at 65,536 entries, after 16 random
     /// draws and a linear scan of the whole ID space, all under this mutex, for
     /// every query a flood sent.
+    ///
+    /// `pending_query.query` is copied, and the copy gets the proxy ID written
+    /// into its first two bytes, ready to re-send as-is. The caller still owns
+    /// its own buffer, and must write the same ID into it before sending.
     pub fn appendQuery(self: *PendingTable, pending_query: PendingQuery) !u16 {
+        // Before the lock: an allocation has no business inside the critical
+        // section every reply and every forward contends on.
+        const copy = try self.gpa.dupe(u8, pending_query.query);
+        errdefer self.gpa.free(copy);
+
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -109,14 +183,23 @@ pub const PendingTable = struct {
             return error.TableFull;
         }
 
+        const proxy_id = try self.claimId();
+        if (copy.len >= 2) std.mem.writeInt(u16, copy[0..2], proxy_id, .big);
+        var stored = pending_query;
+        stored.query = copy;
+        self.map.putAssumeCapacity(proxy_id, stored);
+        return proxy_id;
+    }
+
+    /// Draws a proxy ID not in use and reserves map capacity for it. Holds the
+    /// lock's invariants: called only from `appendQuery`, under the mutex.
+    fn claimId(self: *PendingTable) !u16 {
+        try self.map.ensureUnusedCapacity(1);
+
         var attempts: u16 = 0;
         while (attempts < 16) : (attempts += 1) {
             const proxy_id: u16 = self.rng.random().int(u16);
-            const entry = try self.map.getOrPut(proxy_id);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = pending_query;
-                return proxy_id;
-            }
+            if (!self.map.contains(proxy_id)) return proxy_id;
         }
 
         // Rare: keep scanning linearly
@@ -124,11 +207,7 @@ pub const PendingTable = struct {
         var id: u32 = 0;
         while (id <= std.math.maxInt(u16)) : (id += 1) {
             const proxy_id: u16 = base +% @as(u16, @truncate(id));
-            const entry = try self.map.getOrPut(proxy_id);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = pending_query;
-                return proxy_id;
-            }
+            if (!self.map.contains(proxy_id)) return proxy_id;
         }
 
         return error.IdSpaceExhausted;
@@ -175,10 +254,58 @@ pub const PendingTable = struct {
         defer self.mutex.unlock(self.io);
 
         if (self.map.fetchRemove(proxy_id)) |query| {
-            return query.value;
+            return self.release(query.value);
         }
 
         return null;
+    }
+
+    /// Copies out every entry whose current attempt has timed out but whose
+    /// deadline has not passed, for the sweeper to re-send (P4.3).
+    ///
+    /// Reports and changes nothing: an entry stays due, and is reported again
+    /// next sweep, until `noteResend` moves its `retry_at`. So a re-send the
+    /// sweeper could not make is retried rather than forgotten.
+    pub fn dueRetries(self: *PendingTable, now: i64, out: *Retries) void {
+        self.mutex.lock(self.io) catch return;
+        defer self.mutex.unlock(self.io);
+
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            const q = entry.value_ptr;
+            if (q.retry_at > now or q.expires_at <= now) continue;
+            const start = out.bytes.items.len;
+            out.bytes.appendSlice(self.gpa, q.query) catch return;
+            out.items.append(self.gpa, .{
+                .proxy_id = entry.key_ptr.*,
+                .upstream = q.upstream,
+                .tried = q.tried,
+                .attempts = q.attempts,
+                .start = start,
+                .len = q.query.len,
+            }) catch {
+                out.bytes.shrinkRetainingCapacity(start);
+                return;
+            };
+        }
+    }
+
+    /// Records that a query is being re-sent to `upstream`, and schedules the
+    /// attempt after it. Called **before** the send, so a reply quick enough
+    /// to beat the sweeper back is already from an upstream in `tried`.
+    ///
+    /// Returns false when the entry is gone — answered, or swept, since
+    /// `dueRetries` copied it — and then there is nothing to send.
+    pub fn noteResend(self: *PendingTable, proxy_id: u16, upstream: u8, retry_at: i64) bool {
+        self.mutex.lock(self.io) catch return false;
+        defer self.mutex.unlock(self.io);
+
+        const q = self.map.getPtr(proxy_id) orelse return false;
+        q.upstream = upstream;
+        q.tried |= upstreams.bit(upstream);
+        q.attempts +|= 1;
+        q.retry_at = retry_at;
+        return true;
     }
 
     /// Removes every entry past its deadline, appending each evicted
@@ -218,7 +345,7 @@ pub const PendingTable = struct {
             // If the report can't be recorded the entry is still evicted.
             // Holding a slot open because we failed to allocate a notification
             // would turn a transient OOM into a permanently leaked proxy ID.
-            evicted.append(self.gpa, kv.value) catch {};
+            evicted.append(self.gpa, self.release(kv.value)) catch {};
         }
     }
 };
@@ -444,6 +571,99 @@ test "peek does not consume the entry" {
     try testing.expect(table.peek(id) == null);
 }
 
+test "appendQuery keeps its own copy, stamped with the proxy ID" {
+    var table = PendingTable.init(testing.allocator, testing.io, 21, id_space);
+    // Entries left in the table at `deinit` are freed there; the testing
+    // allocator fails this test if any copy leaks.
+    defer table.deinit();
+
+    var caller = [_]u8{ 0xAB, 0xCD, 1, 2, 3 };
+    var q = queryExpiringIn(testing.io, 0xABCD, std.time.ns_per_s);
+    q.query = &caller;
+    const id = try table.appendQuery(q);
+
+    // The caller's buffer is untouched: it is the caller's to rewrite and send.
+    try testing.expectEqualSlices(u8, &.{ 0xAB, 0xCD, 1, 2, 3 }, &caller);
+    caller[2] = 0xFF;
+
+    const stored = table.peek(id).?.query;
+    try testing.expectEqual(id, std.mem.readInt(u16, stored[0..2], .big));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, stored[2..]);
+
+    // `complete` frees the copy and hands back an entry that no longer
+    // points at it.
+    try testing.expectEqual(@as(usize, 0), table.complete(id).?.query.len);
+
+    // Left for `deinit` to free.
+    _ = try table.appendQuery(q);
+}
+
+test "a refused append frees its copy" {
+    var table = PendingTable.init(testing.allocator, testing.io, 22, 1);
+    defer table.deinit();
+
+    var q = queryExpiringIn(testing.io, 1, std.time.ns_per_s);
+    q.query = &.{ 0, 0, 9 };
+    _ = try table.appendQuery(q);
+    // The testing allocator catches the leak if the copy is not freed on
+    // this path.
+    try testing.expectError(error.TableFull, table.appendQuery(q));
+}
+
+test "dueRetries reports timed-out attempts until noteResend reschedules them" {
+    var table = PendingTable.init(testing.allocator, testing.io, 23, id_space);
+    defer table.deinit();
+    var retries: Retries = .{};
+    defer retries.deinit(testing.allocator);
+
+    const now: i64 = @intCast(std.Io.Timestamp.now(testing.io, std.Io.Clock.boot).nanoseconds);
+    const hour = 3600 * std.time.ns_per_s;
+
+    var due = queryExpiringIn(testing.io, 1, hour);
+    due.query = &.{ 0, 0, 0xD1 };
+    due.retry_at = now - 1;
+    const due_id = try table.appendQuery(due);
+
+    var waiting = queryExpiringIn(testing.io, 2, hour);
+    waiting.query = &.{ 0, 0, 0xD2 };
+    waiting.retry_at = now + hour;
+    _ = try table.appendQuery(waiting);
+
+    // Past its deadline: the sweep's to SERVFAIL, never re-sent.
+    var dead = queryExpiringIn(testing.io, 3, -std.time.ns_per_s);
+    dead.retry_at = now - 1;
+    _ = try table.appendQuery(dead);
+
+    table.dueRetries(now, &retries);
+    try testing.expectEqual(@as(usize, 1), retries.items.items.len);
+    const item = retries.items.items[0];
+    try testing.expectEqual(due_id, item.proxy_id);
+    try testing.expectEqual(@as(u8, 1), item.attempts);
+    // The copy is the stored query, proxy ID and all.
+    const bytes = retries.query(item);
+    try testing.expectEqual(due_id, std.mem.readInt(u16, bytes[0..2], .big));
+    try testing.expectEqual(@as(u8, 0xD1), bytes[2]);
+
+    // Not rescheduled: still due, so a re-send that failed is tried again.
+    retries.clearRetainingCapacity();
+    table.dueRetries(now, &retries);
+    try testing.expectEqual(@as(usize, 1), retries.items.items.len);
+
+    // Rescheduled: recorded on the entry, and no longer due.
+    try testing.expect(table.noteResend(due_id, 2, now + hour));
+    const after = table.peek(due_id).?;
+    try testing.expectEqual(@as(u8, 2), after.upstream);
+    try testing.expectEqual(upstreams.bit(0) | upstreams.bit(2), after.tried);
+    try testing.expectEqual(@as(u8, 2), after.attempts);
+    retries.clearRetainingCapacity();
+    table.dueRetries(now, &retries);
+    try testing.expectEqual(@as(usize, 0), retries.items.items.len);
+
+    // Answered in the meantime: nothing to re-send.
+    _ = table.complete(due_id);
+    try testing.expect(!table.noteResend(due_id, 1, now + hour));
+}
+
 // One line of guard per container. `refAllDecls` is shallow and 0.16.0 has no
 // recursive variant, so a type that is not named here has its methods left
 // unanalysed — see resource_record.zig, where exactly that let a `pub fn` ship
@@ -452,4 +672,5 @@ test "refAllDecls" {
     testing.refAllDecls(@This());
     testing.refAllDecls(PendingQuery);
     testing.refAllDecls(PendingTable);
+    testing.refAllDecls(Retries);
 }

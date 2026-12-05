@@ -9,6 +9,7 @@ const ConnTable = @import("utils/conn_table.zig").ConnTable;
 const edns = @import("dns/edns.zig");
 const Gate = @import("utils/allowed_clients.zig").Gate;
 const BlockResponse = @import("dns/blocked_response.zig").Strategy;
+const Upstreams = @import("utils/upstreams.zig").Upstreams;
 
 /// The TCP listener and its connection table (P3.6), or absent when
 /// `VORTEX_MAX_TCP_CONNS=0`.
@@ -38,7 +39,9 @@ pub const Refresher = struct {
 pub const Context = struct {
     client_socket: *const std.Io.net.Socket = undefined,
     upstream_socket: *const std.Io.net.Socket = undefined,
-    upstream_addr: std.Io.net.IpAddress = undefined,
+    /// Where forwards go, in priority order, and how each is doing (P4.3).
+    /// Read by every forward; written by the dispatcher and the sweeper.
+    upstreams: *Upstreams = undefined,
     pending_table: *PendingTable = undefined,
     policy: *Policy = undefined,
     /// TTL-aware response cache (P3.3). Null when caching is disabled, which is
@@ -82,7 +85,7 @@ pub const Context = struct {
     pub fn init(
         client_socket: *const std.Io.net.Socket,
         upstream_socket: *const std.Io.net.Socket,
-        upstream_addr: std.Io.net.IpAddress,
+        upstreams: *Upstreams,
         pending_table: *PendingTable,
         policy: *Policy,
         cache: ?*Cache,
@@ -93,7 +96,7 @@ pub const Context = struct {
         return .{
             .client_socket = client_socket,
             .upstream_socket = upstream_socket,
-            .upstream_addr = upstream_addr,
+            .upstreams = upstreams,
             .pending_table = pending_table,
             .policy = policy,
             .cache = cache,

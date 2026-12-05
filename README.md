@@ -63,7 +63,7 @@ and edit. Running with no `.env` at all is a supported mode.
 | Variable | Default |
 |---|---|
 | `VORTEX_LISTEN_HOST` / `VORTEX_LISTEN_PORT` | `127.0.0.1` / `5354` |
-| `VORTEX_UPSTREAM_HOST` / `VORTEX_UPSTREAM_PORT` | `192.168.1.1` / `53` |
+| `VORTEX_UPSTREAM_HOST` / `VORTEX_UPSTREAM_PORT` | `192.168.1.1` / `53` (comma-separated list in priority order, up to 8; items may carry their own port, `1.1.1.1:5353` or `[::1]:5353`) |
 | `VORTEX_UPSTREAM_BIND_HOST` / `VORTEX_UPSTREAM_BIND_PORT` | `0.0.0.0` / `0` (ephemeral) |
 | `VORTEX_BLOCKLIST_SOURCE` | StevenBlack `hosts` (URL or local path) |
 | `VORTEX_SUFFIX_BLOCKLIST_SOURCE` | oisd `small.oisd.nl/domainswild2` (URL or local path) |
@@ -251,6 +251,12 @@ query's transaction ID to a random proxy ID, so replies are demuxed by table
 lookup rather than by socket. Every reply is checked against the upstream source
 address before it is forwarded on.
 
+Upstreams are tried in **strict priority order** (P4.3). An attempt unanswered
+after 1.5 s is re-sent, same bytes and proxy ID, to the next upstream, up to three
+attempts inside the 5 s deadline, so a dead primary costs a query 1.5 s rather
+than a SERVFAIL. Three consecutive timeouts mark an upstream down for 30 s, and
+new queries start on the next one. Upstream SERVFAIL is relayed as an answer.
+
 Filtering is a three-stage chain — **allowlist → exact blocklist → suffix
 blocklist** — with a three-valued verdict (`allow` / `block` / `pass`) so an
 allowlist entry can override a block.
@@ -287,11 +293,12 @@ actually move it.
 **The query datapath is complete and tested.** Header validation (QR, opcode,
 QDCOUNT), QName case normalization, a choice of blocked answer per query type
 (null IP, NODATA or NXDOMAIN), replies
-verified against the question that provoked them, SERVFAIL on upstream timeout,
+verified against the question that provoked them, failover across upstreams in
+priority order with SERVFAIL when every attempt times out,
 and TC=1 rather than silent corruption when a reply overflows the receive buffer.
 Every one of those is now asserted end to end against the running binary, not just
-against the pure function behind it. `zig build test` runs **251 tests**: 201 unit
-tests plus 50 integration cases.
+against the pure function behind it. `zig build test` runs **270 tests**: 214 unit
+tests plus 56 integration cases.
 
 **Responses are cached, with honest TTLs.** The compression → parsing → caching
 chain is complete: pointer following (P3.1), the record walk (P3.2), and a

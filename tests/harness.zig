@@ -110,6 +110,12 @@ pub const Options = struct {
     /// `VORTEX_BLOCK_RESPONSE`. Null leaves the binary's default, `null_ip`.
     block_response: ?[]const u8 = null,
 
+    /// A second fake upstream, listed after the first in
+    /// `VORTEX_UPSTREAM_HOST` (P4.3). Off by default, so every case that is
+    /// not about failover runs against a single upstream, as a pre-P4.3
+    /// config does.
+    secondary_upstream: bool = false,
+
     /// `VORTEX_LOG_LEVEL`, over `child_log_level`. For the P2.4 cases, which
     /// assert on `info` lines. `info` logs a few lines per run, not one per
     /// query, so it cannot fill the pipe the way `debug` could.
@@ -198,6 +204,10 @@ pub const Instance = struct {
     /// forwards a query that arrived over TCP over TCP, so a case about that
     /// accepts here.
     upstream_tcp: Io.net.Server,
+    /// False once `closeUpstreamTcp` has closed it.
+    upstream_tcp_open: bool = true,
+    /// The second upstream, when `Options.secondary_upstream` asked for one.
+    secondary: ?struct { udp: Io.net.Socket, tcp: Io.net.Server } = null,
 
     /// Vortex's listening address — where `sendQuery` sends.
     listen_addr: Io.net.IpAddress,
@@ -218,6 +228,16 @@ pub const Instance = struct {
         errdefer upstream.close(io);
         errdefer upstream_tcp.deinit(io);
 
+        var secondary: @FieldType(Instance, "secondary") = null;
+        if (opts.secondary_upstream) {
+            const udp, const tcp = try bindUpstream(io);
+            secondary = .{ .udp = udp, .tcp = tcp };
+        }
+        errdefer if (secondary) |*sec| {
+            sec.udp.close(io);
+            sec.tcp.deinit(io);
+        };
+
         const client_bind = opts.listen.clientBind();
         const client = try client_bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
         errdefer client.close(io);
@@ -237,6 +257,7 @@ pub const Instance = struct {
         const env_path = try writeEnvFile(io, gpa, &tmp, .{
             .listen_port = listen_port,
             .upstream_port = upstream.address.getPort(),
+            .secondary_port = if (secondary) |sec| sec.udp.address.getPort() else null,
             .opts = opts,
         });
         defer gpa.free(env_path);
@@ -265,6 +286,7 @@ pub const Instance = struct {
             .client = client,
             .upstream = upstream,
             .upstream_tcp = upstream_tcp,
+            .secondary = secondary,
             .listen_addr = listen_addr,
             .listen = opts.listen,
             .tmp = tmp,
@@ -282,7 +304,11 @@ pub const Instance = struct {
         self.stopChild();
         self.client.close(self.io);
         self.upstream.close(self.io);
-        self.upstream_tcp.deinit(self.io);
+        if (self.upstream_tcp_open) self.upstream_tcp.deinit(self.io);
+        if (self.secondary) |*sec| {
+            sec.udp.close(self.io);
+            sec.tcp.deinit(self.io);
+        }
         self.child_stderr.deinit(self.gpa);
         self.tmp.cleanup();
         self.* = undefined;
@@ -308,6 +334,17 @@ pub const Instance = struct {
     pub fn recvUpstream(self: *Instance, buf: []u8, timeout_ms: u64) !Forwarded {
         const msg = try self.upstream.receiveTimeout(self.io, buf, durationTimeout(timeout_ms));
         return .{ .data = msg.data, .from = msg.from };
+    }
+
+    /// `recvUpstream`, at the secondary upstream.
+    pub fn recvSecondary(self: *Instance, buf: []u8, timeout_ms: u64) !Forwarded {
+        const msg = try self.secondary.?.udp.receiveTimeout(self.io, buf, durationTimeout(timeout_ms));
+        return .{ .data = msg.data, .from = msg.from };
+    }
+
+    /// Replies from the secondary upstream.
+    pub fn sendSecondaryReply(self: *Instance, to: *const Io.net.IpAddress, msg: []const u8) !void {
+        try self.secondary.?.udp.send(self.io, to, msg);
     }
 
     /// Asserts that nothing reaches the fake upstream within `timeout_ms`.
@@ -363,10 +400,27 @@ pub const Instance = struct {
     /// Accepts the connection Vortex opens to the fake upstream to forward a
     /// TCP query, or `error.Timeout`.
     pub fn acceptUpstreamTcp(self: *Instance, timeout_ms: u64) !Io.net.Stream {
+        return self.acceptOn(&self.upstream_tcp, timeout_ms);
+    }
+
+    /// `acceptUpstreamTcp`, at the secondary upstream.
+    pub fn acceptSecondaryTcp(self: *Instance, timeout_ms: u64) !Io.net.Stream {
+        return self.acceptOn(&self.secondary.?.tcp, timeout_ms);
+    }
+
+    /// Closes the primary upstream's TCP listener, so a connection to it is
+    /// refused: an upstream that is down for TCP (P4.3).
+    pub fn closeUpstreamTcp(self: *Instance) void {
+        if (!self.upstream_tcp_open) return;
+        self.upstream_tcp.deinit(self.io);
+        self.upstream_tcp_open = false;
+    }
+
+    fn acceptOn(self: *Instance, server: *Io.net.Server, timeout_ms: u64) !Io.net.Stream {
         const U = union(enum) { got: anyerror!Io.net.Stream, timeout: Io.Cancelable!void };
         var results: [2]U = undefined;
         var sel = Io.Select(U).init(self.io, &results);
-        try sel.concurrent(.got, acceptOne, .{ self.io, &self.upstream_tcp });
+        try sel.concurrent(.got, acceptOne, .{ self.io, server });
         try sel.concurrent(.timeout, sleepFor, .{ self.io, timeout_ms });
         const first = try sel.await();
         if (sel.cancel()) |late| switch (late) {
@@ -790,6 +844,8 @@ const forwarded_probe_name = "ready-probe.example.com";
 const EnvFields = struct {
     listen_port: u16,
     upstream_port: u16,
+    /// Listed second in `VORTEX_UPSTREAM_HOST`, with its own port.
+    secondary_port: ?u16 = null,
     opts: Options,
 };
 
@@ -810,7 +866,6 @@ fn writeEnvFile(io: Io, gpa: std.mem.Allocator, tmp: *testing.TmpDir, fields: En
     try body.print(gpa,
         \\VORTEX_LISTEN_HOST={s}
         \\VORTEX_LISTEN_PORT={d}
-        \\VORTEX_UPSTREAM_HOST=127.0.0.1
         \\VORTEX_UPSTREAM_PORT={d}
         \\VORTEX_UPSTREAM_BIND_HOST=127.0.0.1
         \\VORTEX_UPSTREAM_BIND_PORT=0
@@ -833,6 +888,14 @@ fn writeEnvFile(io: Io, gpa: std.mem.Allocator, tmp: *testing.TmpDir, fields: En
         fields.opts.cache_dir,
         fields.opts.refresh_secs,
     });
+
+    // The primary takes `VORTEX_UPSTREAM_PORT`; a secondary names its own,
+    // which exercises both forms of a list item.
+    if (fields.secondary_port) |port| {
+        try body.print(gpa, "VORTEX_UPSTREAM_HOST=127.0.0.1, 127.0.0.1:{d}\n", .{port});
+    } else {
+        try body.appendSlice(gpa, "VORTEX_UPSTREAM_HOST=127.0.0.1\n");
+    }
 
     // Appended only when the case asks for it, so the unset case exercises the
     // binary's own default rather than one the harness picked for it.
