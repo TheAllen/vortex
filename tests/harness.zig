@@ -116,6 +116,10 @@ pub const Options = struct {
     /// config does.
     secondary_upstream: bool = false,
 
+    /// `VORTEX_LOCAL_RECORDS`, an absolute path (P4.4). Null leaves it unset:
+    /// no local records, as the binary ships.
+    local_records: ?[]const u8 = null,
+
     /// `VORTEX_LOG_LEVEL`, over `child_log_level`. For the P2.4 cases, which
     /// assert on `info` lines. `info` logs a few lines per run, not one per
     /// query, so it cannot fill the pipe the way `debug` could.
@@ -916,6 +920,9 @@ fn writeEnvFile(io: Io, gpa: std.mem.Allocator, tmp: *testing.TmpDir, fields: En
     }
     if (fields.opts.block_response) |strategy| {
         try body.print(gpa, "VORTEX_BLOCK_RESPONSE={s}\n", .{strategy});
+    }
+    if (fields.opts.local_records) |path| {
+        try body.print(gpa, "VORTEX_LOCAL_RECORDS={s}\n", .{path});
     }
 
     try tmp.dir.writeFile(io, .{ .sub_path = "vortex.env", .data = body.items });

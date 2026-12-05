@@ -46,6 +46,20 @@ A blocked AAAA gets `::`. Any other type (HTTPS, MX, TXT…) gets NODATA: NOERRO
 with no answer and an SOA, so the client caches it. `VORTEX_BLOCK_RESPONSE`
 switches every block to `nodata` or `nxdomain` instead.
 
+Names on your own network can be answered too. Point `VORTEX_LOCAL_RECORDS` at a
+file in `/etc/hosts` format:
+
+```
+192.168.1.10   nas.lan nas
+fd00::10       nas.lan
+192.168.1.20   printer.lan    # the one in the hall
+```
+
+A listed name gets its addresses for A and AAAA (every one listed, up to 8 per
+family, 60 s TTL) and NODATA for any other type. It is never forwarded, and it
+wins over the blocklists. Only the exact name matches: `nas.lan` does not
+answer `media.nas.lan`.
+
 Run the tests with `zig build test --summary all`.
 
 ## Configuration
@@ -72,6 +86,7 @@ and edit. Running with no `.env` at all is a supported mode.
 | `VORTEX_MAX_TCP_CONNS` | `64` (`0` disables the TCP listener) |
 | `VORTEX_HANDLER_THREADS` | CPU count − 1 (`0` handles every query on the ingress thread) |
 | `VORTEX_BLOCK_RESPONSE` | `null_ip`: `0.0.0.0` / `::` for A / AAAA with a 60 s TTL, NODATA otherwise (or `nodata`, `nxdomain` for every type) |
+| `VORTEX_LOCAL_RECORDS` | unset (a hosts-format file of names answered locally; unreadable or malformed refuses to start) |
 | `VORTEX_ALLOW_CLIENTS` | `local`: loopback, RFC 1918, link-local, CGNAT, ULA (comma-separated `local`, `any`, addresses and `addr/len` ranges; anyone else gets no reply) |
 | `VORTEX_ENV_FILE` | `.env` |
 
@@ -179,8 +194,9 @@ To see what a device was given (macOS: `scutil --dns | grep nameserver`; Linux:
 be listed.
 
 Config changes need `systemctl restart vortex`. `systemctl reload vortex` (or
-`kill -HUP`) refreshes the blocklists right away without restarting, but does not
-re-read the config. Stopping (SIGTERM or SIGINT) is clean: every loop is
+`kill -HUP`) refreshes the blocklists and re-reads `VORTEX_LOCAL_RECORDS` right
+away without restarting, but does not re-read the config. A local records file
+that no longer parses is refused on reload, and the names already loaded stay. Stopping (SIGTERM or SIGINT) is clean: every loop is
 cancelled, everything is freed, the process exits 0 and logs `stopped` last.
 Queries in flight at that moment are dropped and their clients retry.
 
@@ -190,7 +206,7 @@ At the shipped `info` level, Vortex logs a summary once a minute, with no
 per-device data:
 
 ```
-ts=… level=info scope=stats window_s=60 queries=812 block=97 hit=430 forward=281 reject=0 timeout=4 servfail=0 dropped=0 shed=0
+ts=… level=info scope=stats window_s=60 queries=812 block=97 local=12 hit=418 forward=281 reject=0 timeout=4 servfail=0 dropped=0 shed=0 retried=2
 ```
 
 Set `VORTEX_LOG_LEVEL=debug` and every query also gets one record, with the
@@ -213,6 +229,7 @@ them, and off again.
                     │    ├─ validateQuery      (header.zig)    │  QR=1 → drop
                     │    ├─ parseQuestion      (question.zig)  │  malformed → drop
                     │    ├─ edns.find          (edns.zig)      │  bad OPT → FORMERR/BADVERS
+                    │    ├─ LocalRecords.plan  (local_records) ──┼──▶ client (local name)
                     │    └─ Policy.decide      (policy.zig)    │
                     │         allow → forward                  │
                     │         block → 0.0.0.0 / :: / NODATA ───┼──▶ client
@@ -297,8 +314,8 @@ verified against the question that provoked them, failover across upstreams in
 priority order with SERVFAIL when every attempt times out,
 and TC=1 rather than silent corruption when a reply overflows the receive buffer.
 Every one of those is now asserted end to end against the running binary, not just
-against the pure function behind it. `zig build test` runs **270 tests**: 214 unit
-tests plus 56 integration cases.
+against the pure function behind it. `zig build test` runs **289 tests**: 227 unit
+tests plus 62 integration cases.
 
 **Responses are cached, with honest TTLs.** The compression → parsing → caching
 chain is complete: pointer following (P3.1), the record walk (P3.2), and a
@@ -330,7 +347,7 @@ The gap is everything around the datapath: config reload, a metrics endpoint
 and rate limiting. EDNS0 and TCP landed 2026-09-28; a systemd unit and IPv6 listening
 (P2.6) on 2026-10-06; the client allowlist (P2.7), the blocked-answer choice
 (P4.1), graceful shutdown with SIGHUP refresh (P2.4) and the per-query log (P2.3)
-on 2026-11-22. [`docs/next_steps.md`](docs/next_steps.md) is the full
+on 2026-11-22; upstream failover (P4.3) and local records (P4.4) on 2026-12-04. [`docs/next_steps.md`](docs/next_steps.md) is the full
 prioritized board.
 
 The testing gap that used to sit here is closed. The unit tests are all over

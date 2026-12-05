@@ -1827,3 +1827,213 @@ test "P4.3 a TCP query fails over when the primary refuses the connection" {
     try testing.expectEqual(@as(u16, 0xFA51), wire.id(answer));
     try testing.expectEqual(@as(u4, wire.RCode.no_error), wire.rcode(answer));
 }
+
+// ── P4.4: local records ───────────────────────────────────────────────────
+
+/// A local records file in the case's own scratch directory. Returns its
+/// absolute path, caller-owned: sentinel-terminated, because freeing it as a
+/// plain slice returns one byte fewer than `realPathFileAlloc` took.
+fn writeLocalRecords(tmp: *testing.TmpDir, data: []const u8) ![:0]u8 {
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "local.hosts", .data = data });
+    return tmp.dir.realPathFileAlloc(testing.io, "local.hosts", testing.allocator);
+}
+
+test "P4.4 a local name gets its addresses for A, NODATA for AAAA, and never goes upstream" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeLocalRecords(&tmp, "192.168.1.10 nas.lan\n192.168.1.11 nas.lan\n");
+    defer testing.allocator.free(path);
+
+    var vortex = try Instance.start(testing.io, testing.allocator, .{ .local_records = path });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    var query_buf: [wire.max_message]u8 = undefined;
+    var buf: [wire.max_message]u8 = undefined;
+
+    // A, asked in mixed case: both addresses in file order, a 60 s TTL, no
+    // SOA, and the question echoed as it was sent.
+    const query = wire.query(&query_buf, 0x6101, "NAS.Lan", .{});
+    try vortex.sendQuery(query);
+    const a = try vortex.recvClient(&buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 0x6101), wire.id(a));
+    try testing.expectEqual(@as(u4, wire.RCode.no_error), wire.rcode(a));
+    try testing.expectEqual(@as(u16, 2), wire.ancount(a));
+    try testing.expectEqual(@as(u16, 0), wire.nscount(a));
+    const q_end = try wire.questionEnd(a);
+    try testing.expectEqualSlices(u8, query[12..q_end], a[12..q_end]);
+    try testing.expectEqual(q_end + 32, a.len);
+    try testing.expectEqual([4]u8{ 192, 168, 1, 10 }, try wire.firstAnswerAddress(a, q_end));
+    try testing.expectEqual([4]u8{ 192, 168, 1, 11 }, try wire.firstAnswerAddress(a, q_end + 16));
+    try testing.expectEqual(@as(u32, 60), try wire.firstAnswerTtl(a, q_end));
+
+    // AAAA: the name is ours and has no IPv6 address, so NODATA with the SOA.
+    // Forwarding it would ask the internet about a LAN name.
+    try vortex.sendQuery(wire.query(&query_buf, 0x6102, "nas.lan", .{ .qtype = wire.Type.aaaa }));
+    const aaaa = try vortex.recvClient(&buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u4, wire.RCode.no_error), wire.rcode(aaaa));
+    try testing.expectEqual(@as(u16, 0), wire.ancount(aaaa));
+    try testing.expectEqual(@as(u16, 1), wire.nscount(aaaa));
+
+    try vortex.expectNoUpstreamQuery(200);
+
+    // Exact match only: a name under it is not local, and goes upstream.
+    try expectForwarded(&vortex, "media.nas.lan", 0x6103);
+}
+
+test "P4.4 a local record wins over the blocklist, and is logged as local" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `ads.example.com` is on the fixture blocklist.
+    const path = try writeLocalRecords(&tmp, "10.0.0.5 ads.example.com\n");
+    defer testing.allocator.free(path);
+
+    var vortex = try Instance.start(testing.io, testing.allocator, .{
+        .local_records = path,
+        .log_level = "debug",
+    });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    var query_buf: [wire.max_message]u8 = undefined;
+    var buf: [wire.max_message]u8 = undefined;
+    try vortex.sendQuery(wire.query(&query_buf, 0x6201, "ads.example.com", .{}));
+    const answer = try vortex.recvClient(&buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 1), wire.ancount(answer));
+    try testing.expectEqual([4]u8{ 10, 0, 0, 5 }, try wire.firstAnswerAddress(answer, try wire.questionEnd(answer)));
+
+    // Another name on the same list is still blocked: the override is the
+    // name, not the list.
+    try expectBlocked(&vortex, "tracker.example.com", 0x6202);
+
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try vortex.signalAndWait(.TERM));
+    try testing.expectEqual(@as(usize, 1), countLines(vortex.childLog(), &.{
+        "scope=query", "qname=\"ads.example.com\"", "verdict=local", "rcode=0",
+    }));
+}
+
+test "P4.4 a local name is answered over TCP too" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeLocalRecords(&tmp, "192.168.1.20 printer.lan\n");
+    defer testing.allocator.free(path);
+
+    var vortex = try Instance.start(testing.io, testing.allocator, .{ .local_records = path });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    const conn = try vortex.tcpConnect();
+    defer conn.close(testing.io);
+
+    var query_buf: [wire.max_message]u8 = undefined;
+    try vortex.tcpSend(conn, wire.query(&query_buf, 0x6301, "printer.lan", .{}));
+    var buf: [wire.max_message]u8 = undefined;
+    const answer = try vortex.tcpRecv(conn, &buf, harness.default_timeout_ms);
+    try testing.expectEqual(@as(u16, 0x6301), wire.id(answer));
+    try testing.expectEqual(@as(u16, 1), wire.ancount(answer));
+    try testing.expectEqual([4]u8{ 192, 168, 1, 20 }, try wire.firstAnswerAddress(answer, try wire.questionEnd(answer)));
+}
+
+/// Polls until `name` is answered locally with `addr`, or gives up. Each round
+/// answers from the upstream if the query was forwarded instead, so polling
+/// leaves nothing pending.
+fn waitUntilLocal(vortex: *Instance, name: []const u8, addr: [4]u8) !void {
+    const rounds = 40;
+    var round: usize = 0;
+    while (round < rounds) : (round += 1) {
+        if (round > 0) try sleepMs(100);
+        var query_buf: [wire.max_message]u8 = undefined;
+        try vortex.sendQuery(wire.query(&query_buf, @intCast(0xD100 + round), name, .{}));
+
+        var upstream_buf: [wire.max_message]u8 = undefined;
+        if (vortex.recvUpstream(&upstream_buf, 200)) |forwarded| {
+            var reply_buf: [wire.max_message]u8 = undefined;
+            const reply = try wire.reply(&reply_buf, forwarded.data, .{});
+            try vortex.sendUpstreamReply(&forwarded.from, reply);
+            var client_buf: [wire.max_message]u8 = undefined;
+            _ = vortex.recvClient(&client_buf, harness.default_timeout_ms) catch {};
+            continue;
+        } else |err| switch (err) {
+            error.Timeout => {},
+            else => return err,
+        }
+
+        var client_buf: [wire.max_message]u8 = undefined;
+        const answer = vortex.recvClient(&client_buf, 200) catch continue;
+        if (wire.ancount(answer) != 1) continue;
+        const got = wire.firstAnswerAddress(answer, try wire.questionEnd(answer)) catch continue;
+        if (std.mem.eql(u8, &got, &addr)) return;
+    }
+    std.debug.print("'{s}' was never answered locally after {d} rounds\n", .{ name, rounds });
+    return error.ReloadNeverLanded;
+}
+
+fn rewriteLocalRecords(tmp: *testing.TmpDir, data: []const u8) !void {
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "local.hosts", .data = data });
+}
+
+test "P4.4 SIGHUP reloads the local records, and a broken file keeps the live ones" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeLocalRecords(&tmp, "10.0.0.1 alpha.lan\n");
+    defer testing.allocator.free(path);
+
+    // Blocklist refresh off, the harness default: SIGHUP must reload the
+    // local records on its own, not only alongside a blocklist refresh.
+    var vortex = try Instance.start(testing.io, testing.allocator, .{
+        .local_records = path,
+        .log_level = "info",
+    });
+    defer vortex.deinit();
+    errdefer vortex.reportChildLog();
+
+    try waitUntilLocal(&vortex, "alpha.lan", .{ 10, 0, 0, 1 });
+
+    try rewriteLocalRecords(&tmp, "10.0.0.2 beta.lan\n");
+    try vortex.signal(.HUP);
+
+    // Both directions: `beta` answering proves the new file is live, and
+    // `alpha` going upstream proves it replaced the old one.
+    try waitUntilLocal(&vortex, "beta.lan", .{ 10, 0, 0, 2 });
+    try expectForwarded(&vortex, "alpha.lan", 0x6401);
+
+    // A typo saved mid-edit: the reload is refused, and `beta` still answers.
+    try rewriteLocalRecords(&tmp, "10.0.0.3 gamma.lan\n10.0.0 broken.lan\n");
+    try vortex.signal(.HUP);
+    try sleepMs(500);
+    try waitUntilLocal(&vortex, "beta.lan", .{ 10, 0, 0, 2 });
+    try expectForwarded(&vortex, "gamma.lan", 0x6402);
+
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try vortex.signalAndWait(.TERM));
+    const log = vortex.childLog();
+    try testing.expect(std.mem.indexOf(u8, log, "local records reloaded: 1 names") != null);
+    try testing.expect(std.mem.indexOf(u8, log, "line 2: not an IPv4 or IPv6 address") != null);
+    try testing.expect(std.mem.indexOf(u8, log, "keeping 1 names") != null);
+    // With local records configured, SIGHUP did something, so it was not
+    // reported as ignored.
+    try testing.expect(std.mem.indexOf(u8, log, "SIGHUP ignored") == null);
+}
+
+test "P4.4 a malformed local records file refuses to start, naming the line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeLocalRecords(&tmp, "192.168.1.10 nas.lan\n192.168.1.11 bad..lan\n");
+    defer testing.allocator.free(path);
+
+    var result = try harness.runUntilExit(testing.io, testing.allocator, .{ .local_records = path });
+    defer result.deinit(testing.allocator);
+
+    try testing.expect(result.failed());
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "line 2: not a valid hostname") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "refusing to start") != null);
+}
+
+test "P4.4 a missing local records file refuses to start" {
+    var result = try harness.runUntilExit(testing.io, testing.allocator, .{
+        .local_records = "/nonexistent/vortex-local.hosts",
+    });
+    defer result.deinit(testing.allocator);
+
+    try testing.expect(result.failed());
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "cannot read local records") != null);
+}

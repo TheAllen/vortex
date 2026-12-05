@@ -3,6 +3,8 @@ const std = @import("std");
 
 const backoff = @import("utils/backoff.zig");
 const blocked_response = @import("dns/blocked_response.zig");
+const local_records = @import("dns/local_records.zig");
+const LocalRecords = local_records.LocalRecords;
 const cache_mod = @import("dns/cache.zig");
 const Cache = cache_mod.Cache;
 const CacheKey = cache_mod.CacheKey;
@@ -176,8 +178,10 @@ fn bootNs(io: std.Io) i64 {
 ///   1. Header — QR=1 dropped; bad opcode or QDCOUNT answered header-only.
 ///   2. Question — unparseable is dropped.
 ///   3. OPT (P3.5) — malformed or duplicated is FORMERR; version > 0 is BADVERS.
-///   4. Policy — a blocked name is answered here, with our OPT if it sent one.
-///   5. Cache — **after** policy, never before: a name cached and then added to
+///   4. Local records (P4.4) — a name the operator wrote down is answered
+///      here, every type of it, before any list can block it.
+///   5. Policy — a blocked name is answered here, with our OPT if it sent one.
+///   6. Cache — **after** policy, never before: a name cached and then added to
 ///      a refreshed blocklist (P2.2) would otherwise keep resolving for up to a
 ///      TTL. The blocklist wins, always.
 ///
@@ -255,6 +259,23 @@ fn decide(
         return .{ .reply = reply };
     };
 
+    if (ctx.local_records) |local| {
+        var answers: [local_records.max_per_family]blocked_response.Answer = undefined;
+        if (try local.plan(io, domain, question.qtype, question.qclass, &answers)) |p| {
+            const reply = blocked_response.buildInto(out, data, q_end, p.rcode, .{
+                .answers = p.answers,
+                .soa = p.soa,
+                .opt = our_opt,
+            }) catch {
+                std.log.warn("dropping local reply for {s}: reply buffer too small", .{domain});
+                query_event.countDropped();
+                return .drop;
+            };
+            emitLocal(io, meta, domain, question.qtype, .local, reply);
+            return .{ .reply = reply };
+        }
+    }
+
     switch (try ctx.policy.decide(io, domain)) {
         // Neither is final: an allowed or unlisted name still goes on to the
         // cache and upstream, and its record is written where that ends.
@@ -266,7 +287,7 @@ fn decide(
             // one (RFC 6891 §7).
             const p = blocked_response.plan(ctx.block_response, question.qtype, question.qclass);
             const reply = blocked_response.buildInto(out, data, q_end, p.rcode, .{
-                .answer = p.answer,
+                .answers = p.answers,
                 .soa = p.soa,
                 .opt = our_opt,
             }) catch {
@@ -1293,6 +1314,19 @@ pub fn main(init: std.process.Init) !void {
     // arrives during startup is held, and acted on at the first poll below.
     signals.install();
 
+    // Before the sockets and the blocklist fetch, so a typo in the operator's
+    // own file fails in milliseconds, not after a 25 s download. `load` has
+    // already logged the path, line and reason.
+    var local: ?LocalRecords = if (cfg.local_records) |path| blk: {
+        const records = local_records.load(gpa, io, path) catch |err| {
+            std.log.err("VORTEX_LOCAL_RECORDS unusable; refusing to start", .{});
+            return err;
+        };
+        std.log.info("local records: {d} names from '{s}'", .{ records.count(), path });
+        break :blk .init(records);
+    } else null;
+    defer if (local) |*l| l.deinit();
+
     // Before the first `async` anywhere — `buildSnapshot` below is one — so no
     // task is ever admitted under the old limit. The refresher and the TCP
     // accept loop only exist when enabled, and the count has to agree with
@@ -1408,6 +1442,7 @@ pub fn main(init: std.process.Init) !void {
     ctx.tcp = if (tcp) |*t| t else null;
     ctx.client_gate = &client_gate;
     ctx.block_response = cfg.block_response;
+    ctx.local_records = if (local) |*l| l else null;
     // Raised by the main thread on SIGHUP, polled by the refresher.
     var reload_flag: std.atomic.Value(bool) = .init(false);
     ctx.reload = if (refresher != null) &reload_flag else null;
@@ -1451,10 +1486,7 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         switch (signals.poll()) {
             .none => {},
-            .reload => if (ctx.reload) |flag| flag.store(true, .release) else std.log.warn(
-                "SIGHUP ignored: blocklist refresh is disabled (VORTEX_BLOCKLIST_REFRESH_SECS=0)",
-                .{},
-            ),
+            .reload => onReload(io, &ctx, cfg.local_records),
             .stop => break,
         }
         io.sleep(std.Io.Duration.fromMilliseconds(signal_poll_ms), std.Io.Clock.boot) catch break;
@@ -1465,6 +1497,36 @@ pub fn main(init: std.process.Init) !void {
     // 2026-11-22.
     std.log.info("shutting down signal={s}", .{signals.stopSignalName()});
     clean_shutdown = true;
+}
+
+/// SIGHUP: re-reads the local records here, then wakes the refresher for the
+/// blocklists (P2.4).
+///
+/// The local file is read on the main thread rather than handed to the
+/// refresher, because it is a few kilobytes off local disk and must reload
+/// whether or not blocklist refresh is enabled.
+fn onReload(io: std.Io, ctx: *const Context, local_path: ?[]const u8) void {
+    if (ctx.local_records) |live| reloadLocal(io, ctx.gpa, live, local_path.?);
+
+    if (ctx.reload) |flag| {
+        flag.store(true, .release);
+    } else if (ctx.local_records == null) {
+        std.log.warn("SIGHUP ignored: blocklist refresh is disabled (VORTEX_BLOCKLIST_REFRESH_SECS=0)", .{});
+    }
+}
+
+/// Replaces the live local records with a fresh read of `path`. A file that
+/// no longer reads or parses leaves the live generation in place: a typo saved
+/// mid-edit should not make every LAN name vanish.
+fn reloadLocal(io: std.Io, gpa: std.mem.Allocator, live: *LocalRecords, path: []const u8) void {
+    const fresh = local_records.load(gpa, io, path) catch |err| {
+        const kept = live.count(io) catch return;
+        std.log.err("local records reload failed: {s}; keeping {d} names", .{ @errorName(err), kept });
+        return;
+    };
+    const names = fresh.count();
+    live.install(io, fresh) catch return;
+    std.log.info("local records reloaded: {d} names from '{s}'", .{ names, path });
 }
 
 /// How often the main thread checks for a signal. The only latency a signal
@@ -1546,6 +1608,7 @@ test {
     _ = @import("dns/cache.zig");
     _ = @import("dns/edns.zig");
     _ = @import("dns/header.zig");
+    _ = @import("dns/local_records.zig");
     _ = @import("dns/name_reader.zig");
     _ = @import("dns/question.zig");
     _ = @import("dns/resource_record.zig");

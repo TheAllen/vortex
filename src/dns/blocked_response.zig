@@ -5,8 +5,9 @@ const Header = @import("header.zig").Header;
 const edns = @import("edns.zig");
 
 /// Builds a locally-synthesized reply to a query we are answering ourselves:
-/// the original question echoed back, response flags set, then optionally one
-/// answer record (a null-IP block, P4.1), optionally a synthetic SOA in
+/// the original question echoed back, response flags set, then any answer
+/// records (a null-IP block, P4.1, or a local record, P4.4), optionally a
+/// synthetic SOA in
 /// Authority (so a negative block can be cached, RFC 2308) and optionally our
 /// own OPT in Additional. `plan` decides which, for a blocked name.
 ///
@@ -51,9 +52,9 @@ pub fn buildInto(
     var at = question_end;
 
     // Answer, then Authority, then Additional: RFC 1035 §4.1's section order.
-    if (opts.answer) |answer| {
-        std.mem.writeInt(u16, reply[6..8], 1, .big); // ANCOUNT = 1
-        at = answer.write(reply, at);
+    if (opts.answers.len > 0) {
+        std.mem.writeInt(u16, reply[6..8], @intCast(opts.answers.len), .big); // ANCOUNT
+        for (opts.answers) |answer| at = answer.write(reply, at);
     }
     if (opts.soa) {
         std.mem.writeInt(u16, reply[8..10], 1, .big); // NSCOUNT = 1
@@ -71,9 +72,10 @@ pub fn buildInto(
 }
 
 pub const Options = struct {
-    /// One answer record for the question, before everything else. Set for a
-    /// null-IP block (P4.1); null for every negative answer.
-    answer: ?Answer = null,
+    /// Answer records for the question, before everything else, in order. One
+    /// for a null-IP block (P4.1), one or more for a local record (P4.4), none
+    /// for every negative answer.
+    answers: []const Answer = &.{},
     /// Append the synthetic SOA. On for a negative blocked answer (NXDOMAIN or
     /// NODATA), off for a null-IP answer and for BADVERS.
     soa: bool = true,
@@ -81,18 +83,27 @@ pub const Options = struct {
     opt: ?Opt = null,
 };
 
-/// TTL on a null-IP answer. Short on purpose: a device holds the block for
-/// this long after the name is unblocked, and blocked names are answered
-/// locally, so re-asking costs nothing upstream. Decided 2026-11-22.
+/// TTL on every answer record Vortex writes itself: a null-IP block and a
+/// local record alike. Short on purpose: a device holds the block for this
+/// long after the name is unblocked, or the old address for this long after a
+/// local record is changed and reloaded, and both are answered locally, so
+/// re-asking costs nothing upstream. Decided 2026-11-22 for blocks, and kept
+/// for local records (P4.4) on 2026-12-04.
 pub const answer_ttl: u32 = 60;
 
-/// The unroutable address a null-IP block answers with: `0.0.0.0` or `::`.
+/// One address record: the unroutable `0.0.0.0` or `::` a null-IP block
+/// answers with, or a local record's address.
 pub const Answer = union(enum) {
     a: [4]u8,
     aaaa: [16]u8,
 
     pub const zero_a: Answer = .{ .a = @splat(0) };
     pub const zero_aaaa: Answer = .{ .aaaa = @splat(0) };
+
+    /// For `Plan.answers`, which holds a slice: static, so a plan can be
+    /// returned by value without pointing into a dead stack frame.
+    const only_zero_a = [_]Answer{zero_a};
+    const only_zero_aaaa = [_]Answer{zero_aaaa};
 
     /// NAME, TYPE, CLASS, TTL and RDLENGTH, before the address.
     const fixed_len = 12;
@@ -118,6 +129,8 @@ pub const Answer = union(enum) {
     /// Writes the record at `at` and returns the offset one past it. The name
     /// is a compression pointer to the question's QNAME, which always starts
     /// at offset 12, so the answer is for exactly the name that was asked.
+    /// That pointer is also why the record is never for any other name: a
+    /// local record answers only the name it was asked for, never a CNAME.
     fn write(self: Answer, out: []u8, at: usize) usize {
         const rec = out[at..][0..self.wireLen()];
         std.mem.writeInt(u16, rec[0..2], 0xC00C, .big); // NAME → offset 12
@@ -131,9 +144,9 @@ pub const Answer = union(enum) {
     }
 };
 
-const qtype_a: u16 = 1;
-const qtype_aaaa: u16 = 28;
-const class_in: u16 = 1;
+pub const qtype_a: u16 = 1;
+pub const qtype_aaaa: u16 = 28;
+pub const class_in: u16 = 1;
 
 /// How a blocked name is answered (P4.1): `VORTEX_BLOCK_RESPONSE`.
 pub const Strategy = enum {
@@ -154,11 +167,17 @@ pub const Strategy = enum {
     }
 };
 
-/// What a blocked reply carries, before the OPT, which is the caller's call.
+/// What a locally answered reply carries, before the OPT, which is the
+/// caller's call. Made by `plan` for a blocked name and by
+/// `local_records.Records.plan` for a local one (P4.4).
 pub const Plan = struct {
     rcode: Header.RCode,
-    answer: ?Answer,
+    answers: []const Answer = &.{},
     soa: bool,
+
+    /// NOERROR, no answer, and an SOA so the client can cache it (RFC 2308):
+    /// "the name exists, but has no record of this type".
+    pub const nodata: Plan = .{ .rcode = .no_error, .soa = true };
 };
 
 /// Picks the reply for a blocked question. Pure, so the whole
@@ -170,13 +189,13 @@ pub const Plan = struct {
 /// A null-IP answer carries no SOA, because it is a positive answer and the
 /// SOA exists only so a negative one can be cached (RFC 2308).
 pub fn plan(strategy: Strategy, qtype: u16, qclass: u16) Plan {
-    const nodata: Plan = .{ .rcode = .no_error, .answer = null, .soa = true };
+    const nodata = Plan.nodata;
     return switch (strategy) {
-        .nxdomain => .{ .rcode = .name_error, .answer = null, .soa = true },
+        .nxdomain => .{ .rcode = .name_error, .soa = true },
         .nodata => nodata,
         .null_ip => if (qclass != class_in) nodata else switch (qtype) {
-            qtype_a => .{ .rcode = .no_error, .answer = Answer.zero_a, .soa = false },
-            qtype_aaaa => .{ .rcode = .no_error, .answer = Answer.zero_aaaa, .soa = false },
+            qtype_a => .{ .rcode = .no_error, .answers = &Answer.only_zero_a, .soa = false },
+            qtype_aaaa => .{ .rcode = .no_error, .answers = &Answer.only_zero_aaaa, .soa = false },
             else => nodata,
         },
     };
@@ -191,8 +210,9 @@ pub const Opt = struct {
 
 /// Bytes `buildInto` writes for this question and these options.
 pub fn wireLen(question_end: usize, opts: Options) usize {
-    return question_end +
-        (if (opts.answer) |a| a.wireLen() else 0) +
+    var answers_len: usize = 0;
+    for (opts.answers) |a| answers_len += a.wireLen();
+    return question_end + answers_len +
         (if (opts.soa) @as(usize, Authority.WIRE_LEN) else 0) +
         (if (opts.opt != null) @as(usize, edns.opt_wire_len) else 0);
 }
@@ -371,7 +391,7 @@ const query_ads_aaaa = blk: {
 test "build emits the exact null-IP A answer, with no SOA" {
     var buf: [512]u8 = undefined;
     const reply = try buildInto(&buf, &query_ads_example_com, ads_question_end, .no_error, .{
-        .answer = Answer.zero_a,
+        .answers = &.{Answer.zero_a},
         .soa = false,
     });
 
@@ -394,7 +414,7 @@ test "build emits the exact null-IP A answer, with no SOA" {
 test "build emits the exact null-IP AAAA answer, then our OPT" {
     var buf: [512]u8 = undefined;
     const reply = try buildInto(&buf, &query_ads_aaaa, ads_question_end, .no_error, .{
-        .answer = Answer.zero_aaaa,
+        .answers = &.{Answer.zero_aaaa},
         .soa = false,
         .opt = .{ .udp_size = 1232, .do_bit = false },
     });
@@ -415,8 +435,24 @@ test "build emits the exact null-IP AAAA answer, then our OPT" {
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0x29, 0x04, 0xD0, 0, 0, 0, 0, 0, 0 }, reply[answer_end..]);
 }
 
+test "build writes several answers in order, counted in ANCOUNT (P4.4)" {
+    var buf: [512]u8 = undefined;
+    const reply = try buildInto(&buf, &query_ads_example_com, ads_question_end, .no_error, .{
+        .answers = &.{ .{ .a = .{ 192, 168, 1, 10 } }, .{ .a = .{ 192, 168, 1, 11 } } },
+        .soa = false,
+    });
+
+    try testing.expectEqual(@as(usize, ads_question_end + 32), reply.len);
+    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, reply[6..8], .big)); // ANCOUNT
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, reply[8..10], .big)); // NSCOUNT
+    try testing.expectEqualSlices(u8, &.{
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 192, 168, 1, 10,
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 192, 168, 1, 11,
+    }, reply[ads_question_end..]);
+}
+
 test "build refuses a buffer one byte short of an answer" {
-    const opts: Options = .{ .answer = Answer.zero_aaaa, .soa = false };
+    const opts: Options = .{ .answers = &.{Answer.zero_aaaa}, .soa = false };
     var buf: [ads_question_end + 27]u8 = undefined;
     try testing.expectEqual(@as(usize, buf.len + 1), wireLen(ads_question_end, opts));
     try testing.expectError(error.NoSpaceLeft, buildInto(&buf, &query_ads_aaaa, ads_question_end, .no_error, opts));
@@ -432,17 +468,17 @@ test "plan: every strategy against A, AAAA, HTTPS and a non-IN class" {
     // null_ip: an address for A and AAAA only, NODATA for everything else.
     const pa = plan(.null_ip, a, in);
     try testing.expectEqual(Header.RCode.no_error, pa.rcode);
-    try testing.expectEqualDeep(@as(?Answer, Answer.zero_a), pa.answer);
+    try testing.expectEqualSlices(Answer, &.{Answer.zero_a}, pa.answers);
     try testing.expect(!pa.soa);
 
     const p6 = plan(.null_ip, aaaa, in);
-    try testing.expectEqualDeep(@as(?Answer, Answer.zero_aaaa), p6.answer);
+    try testing.expectEqualSlices(Answer, &.{Answer.zero_aaaa}, p6.answers);
     try testing.expect(!p6.soa);
 
     for ([_][2]u16{ .{ https, in }, .{ 15, in }, .{ 255, in }, .{ a, chaos }, .{ aaaa, chaos } }) |q| {
         const p = plan(.null_ip, q[0], q[1]);
         try testing.expectEqual(Header.RCode.no_error, p.rcode);
-        try testing.expectEqual(@as(?Answer, null), p.answer);
+        try testing.expectEqual(@as(usize, 0), p.answers.len);
         try testing.expect(p.soa);
     }
 
@@ -450,12 +486,12 @@ test "plan: every strategy against A, AAAA, HTTPS and a non-IN class" {
     for ([_]u16{ a, aaaa, https }) |qtype| {
         const nd = plan(.nodata, qtype, in);
         try testing.expectEqual(Header.RCode.no_error, nd.rcode);
-        try testing.expectEqual(@as(?Answer, null), nd.answer);
+        try testing.expectEqual(@as(usize, 0), nd.answers.len);
         try testing.expect(nd.soa);
 
         const nx = plan(.nxdomain, qtype, in);
         try testing.expectEqual(Header.RCode.name_error, nx.rcode);
-        try testing.expectEqual(@as(?Answer, null), nx.answer);
+        try testing.expectEqual(@as(usize, 0), nx.answers.len);
         try testing.expect(nx.soa);
     }
 }

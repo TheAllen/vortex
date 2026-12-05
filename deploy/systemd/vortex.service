@@ -42,8 +42,8 @@ RestartSec=5s
 # everything is freed, and the process exits 0, logging `stopped` last. Queries
 # in flight are dropped rather than drained; their clients retry in about a
 # second. `systemctl reload vortex` refreshes the blocklists now instead of at
-# the next interval. It does not re-read this file's settings: those still need
-# a restart.
+# the next interval, and re-reads VORTEX_LOCAL_RECORDS. It does not re-read
+# this file's settings: those still need a restart.
 ExecReload=/bin/kill -HUP $MAINPID
 
 # ---- Identity and state ------------------------------------------------
