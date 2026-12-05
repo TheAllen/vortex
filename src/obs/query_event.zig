@@ -98,6 +98,10 @@ const Counters = struct {
     dropped: std.atomic.Value(u64) = .init(0),
     /// Forwards refused at the pending cap (P1.5).
     shed: std.atomic.Value(u64) = .init(0),
+    /// Attempts re-sent after one timed out (P4.3). Not queries: one query
+    /// can be re-sent twice. A count that climbs means an upstream is
+    /// dropping queries, even while every query still gets its answer.
+    retried: std.atomic.Value(u64) = .init(0),
 };
 
 var counters: Counters = .{};
@@ -124,6 +128,11 @@ pub fn countShed() void {
     _ = counters.shed.fetchAdd(1, .monotonic);
 }
 
+/// An attempt re-sent after a timeout.
+pub fn countRetried() void {
+    _ = counters.retried.fetchAdd(1, .monotonic);
+}
+
 pub const Snapshot = struct {
     block: u64,
     hit: u64,
@@ -133,6 +142,7 @@ pub const Snapshot = struct {
     servfail: u64,
     dropped: u64,
     shed: u64,
+    retried: u64,
 
     /// Queries that got a record: everything but `dropped` and `shed`.
     pub fn queries(self: Snapshot) u64 {
@@ -140,7 +150,7 @@ pub const Snapshot = struct {
     }
 
     pub fn isEmpty(self: Snapshot) bool {
-        return self.queries() + self.dropped + self.shed == 0;
+        return self.queries() + self.dropped + self.shed + self.retried == 0;
     }
 };
 
@@ -155,6 +165,7 @@ pub fn take() Snapshot {
         .servfail = counters.servfail.swap(0, .monotonic),
         .dropped = counters.dropped.swap(0, .monotonic),
         .shed = counters.shed.swap(0, .monotonic),
+        .retried = counters.retried.swap(0, .monotonic),
     };
 }
 
@@ -173,6 +184,7 @@ pub fn logSnapshot(s: Snapshot, window_s: u32) void {
         .servfail = s.servfail,
         .dropped = s.dropped,
         .shed = s.shed,
+        .retried = s.retried,
     });
 }
 
@@ -191,6 +203,8 @@ test "each verdict increments its own counter, and take resets them" {
     count(.servfail);
     countDropped();
     countShed();
+    countRetried();
+    countRetried();
 
     const s = take();
     try testing.expectEqual(@as(u64, 2), s.block);
@@ -201,7 +215,8 @@ test "each verdict increments its own counter, and take resets them" {
     try testing.expectEqual(@as(u64, 1), s.servfail);
     try testing.expectEqual(@as(u64, 1), s.dropped);
     try testing.expectEqual(@as(u64, 1), s.shed);
-    // Dropped and shed datagrams are not queries.
+    try testing.expectEqual(@as(u64, 2), s.retried);
+    // Dropped and shed datagrams, and re-sends, are not queries.
     try testing.expectEqual(@as(u64, 7), s.queries());
 
     try testing.expect(take().isEmpty());
