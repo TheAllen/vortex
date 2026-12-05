@@ -30,6 +30,8 @@ pub const Transport = enum { udp, tcp };
 pub const Verdict = enum {
     /// Answered locally from the blocklist.
     block,
+    /// Answered locally from `VORTEX_LOCAL_RECORDS` (P4.4).
+    local,
     /// Answered from the cache.
     hit,
     /// Forwarded, and upstream's reply relayed.
@@ -88,6 +90,7 @@ pub fn rcodeOf(reply: []const u8) u4 {
 /// once-a-minute summary.
 const Counters = struct {
     block: std.atomic.Value(u64) = .init(0),
+    local: std.atomic.Value(u64) = .init(0),
     hit: std.atomic.Value(u64) = .init(0),
     forward: std.atomic.Value(u64) = .init(0),
     reject: std.atomic.Value(u64) = .init(0),
@@ -109,6 +112,7 @@ var counters: Counters = .{};
 fn count(v: Verdict) void {
     const c = switch (v) {
         .block => &counters.block,
+        .local => &counters.local,
         .hit => &counters.hit,
         .forward => &counters.forward,
         .reject => &counters.reject,
@@ -135,6 +139,7 @@ pub fn countRetried() void {
 
 pub const Snapshot = struct {
     block: u64,
+    local: u64,
     hit: u64,
     forward: u64,
     reject: u64,
@@ -146,7 +151,7 @@ pub const Snapshot = struct {
 
     /// Queries that got a record: everything but `dropped` and `shed`.
     pub fn queries(self: Snapshot) u64 {
-        return self.block + self.hit + self.forward + self.reject + self.timeout + self.servfail;
+        return self.block + self.local + self.hit + self.forward + self.reject + self.timeout + self.servfail;
     }
 
     pub fn isEmpty(self: Snapshot) bool {
@@ -158,6 +163,7 @@ pub const Snapshot = struct {
 pub fn take() Snapshot {
     return .{
         .block = counters.block.swap(0, .monotonic),
+        .local = counters.local.swap(0, .monotonic),
         .hit = counters.hit.swap(0, .monotonic),
         .forward = counters.forward.swap(0, .monotonic),
         .reject = counters.reject.swap(0, .monotonic),
@@ -177,6 +183,7 @@ pub fn logSnapshot(s: Snapshot, window_s: u32) void {
         .window_s = window_s,
         .queries = s.queries(),
         .block = s.block,
+        .local = s.local,
         .hit = s.hit,
         .forward = s.forward,
         .reject = s.reject,
@@ -196,6 +203,9 @@ test "each verdict increments its own counter, and take resets them" {
     _ = take();
     count(.block);
     count(.block);
+    count(.local);
+    count(.local);
+    count(.local);
     count(.hit);
     count(.forward);
     count(.reject);
@@ -208,6 +218,7 @@ test "each verdict increments its own counter, and take resets them" {
 
     const s = take();
     try testing.expectEqual(@as(u64, 2), s.block);
+    try testing.expectEqual(@as(u64, 3), s.local);
     try testing.expectEqual(@as(u64, 1), s.hit);
     try testing.expectEqual(@as(u64, 1), s.forward);
     try testing.expectEqual(@as(u64, 1), s.reject);
@@ -217,7 +228,7 @@ test "each verdict increments its own counter, and take resets them" {
     try testing.expectEqual(@as(u64, 1), s.shed);
     try testing.expectEqual(@as(u64, 2), s.retried);
     // Dropped and shed datagrams, and re-sends, are not queries.
-    try testing.expectEqual(@as(u64, 7), s.queries());
+    try testing.expectEqual(@as(u64, 10), s.queries());
 
     try testing.expect(take().isEmpty());
 }

@@ -219,6 +219,11 @@ pub const Settings = struct {
     /// Defaults to `null_ip`: `0.0.0.0` / `::` for A / AAAA, NODATA otherwise.
     block_response: BlockResponse,
 
+    /// Hosts-style file of names answered locally (P4.4), or null for none;
+    /// see [dns/local_records.zig](dns/local_records.zig). Read at startup and
+    /// again on SIGHUP. A file that cannot be read or parsed refuses to start.
+    local_records: ?[]const u8,
+
     pub const defaults: Settings = .{
         .listen_host = "127.0.0.1",
         .listen_port = 5354,
@@ -266,6 +271,8 @@ pub const Settings = struct {
         .allowed_clients = AllowedClients.local,
 
         .block_response = .null_ip,
+
+        .local_records = null,
     };
 
     /// Environment file consulted when `VORTEX_ENV_FILE` is unset. Missing is
@@ -398,6 +405,7 @@ pub const Settings = struct {
                 error.InvalidBlockResponse,
                 "null_ip, nodata or nxdomain",
             ),
+            .local_records = envOptStr(environ, "VORTEX_LOCAL_RECORDS"),
         };
     }
 
@@ -518,6 +526,13 @@ pub const Settings = struct {
     /// `VORTEX_CACHE_DIR=` would silently resolve back to the default path.
     fn envStrAllowEmpty(environ: *const Environ.Map, key: []const u8, fallback: []const u8) []const u8 {
         return environ.get(key) orelse fallback;
+    }
+
+    /// `envStr` for a setting that is off unless given: unset and empty are
+    /// both null.
+    fn envOptStr(environ: *const Environ.Map, key: []const u8) ?[]const u8 {
+        const raw = environ.get(key) orelse return null;
+        return if (raw.len == 0) null else raw;
     }
 
     fn envStr(environ: *const Environ.Map, key: []const u8, fallback: []const u8) []const u8 {
@@ -1004,6 +1019,17 @@ test "fromEnviron reads block_response, defaulting to null_ip" {
     // A typo is a startup error, never a silent fall back to the default.
     try map.put("VORTEX_BLOCK_RESPONSE", "0.0.0.0");
     try testing.expectError(error.InvalidBlockResponse, Settings.fromEnviron(&map));
+}
+
+test "fromEnviron reads local_records: unset and empty are both off" {
+    var map = Environ.Map.init(testing.allocator);
+    defer map.deinit();
+
+    try testing.expectEqual(@as(?[]const u8, null), (try Settings.fromEnviron(&map)).local_records);
+    try map.put("VORTEX_LOCAL_RECORDS", "");
+    try testing.expectEqual(@as(?[]const u8, null), (try Settings.fromEnviron(&map)).local_records);
+    try map.put("VORTEX_LOCAL_RECORDS", "/etc/vortex/local.hosts");
+    try testing.expectEqualStrings("/etc/vortex/local.hosts", (try Settings.fromEnviron(&map)).local_records.?);
 }
 
 test "fromEnviron reads the upstream list, with UPSTREAM_PORT as the default port" {

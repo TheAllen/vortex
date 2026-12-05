@@ -7,6 +7,8 @@ integration cases**). *Updated 2026-09-27: 166/166 — 149 unit, 17 integration.
 *Updated 2026-11-22: 251/251 — 201 unit, 50 integration — on both 0.16.0 and 0.17.1. P2.7,
 P4.1, P2.4 and P2.3 phase 2 landed; next in the [suggested order](#suggested-order) is step 1,
 running the unit on a real systemd host.*
+*Updated 2026-12-04: 289/289 — 227 unit, 62 integration — on both toolchains. P4.3 failover
+and the first slice of P4.4 (local A/AAAA records) landed; step 1 is still next.*
 
 **2026-11-15: P2.7 rescoped to the deployment Vortex is meant for, a home network.**
 Behind a home router's NAT, nothing on the internet can reach port 53 unless the port is
@@ -651,9 +653,20 @@ real sinkhole (the Pi-hole / AdGuard Home / Unbound-`local-zone` feature class).
   not configurable (P2.1); upstream health is visible only as log lines and the `retried`
   count, not per upstream.
 - **P4.4 — local custom records / conditional forwarding.** The staple sinkhole features beyond
-  blocking: local A/PTR records (name your LAN devices), CNAME/host overrides, and
-  split-horizon / conditional forwarding (send `*.internal` to a different upstream).
-  These slot in ahead of the blocklist as another `Filter`/resolver stage.
+  blocking. **First slice done 2026-12-04: local A/AAAA records.** `VORTEX_LOCAL_RECORDS` names
+  a hosts-format file; a listed name is answered locally for every type (its addresses for
+  A/AAAA, NODATA otherwise), ahead of the allowlist and blocklists, and the file is re-read
+  on SIGHUP. See [changelog.md](changelog.md#landed-2026-12-04--p44-local-records-first-slice).
+  **Still open, in the order they build on it:**
+  - **PTR** generated from the same file (`in-addr.arpa` / `ip6.arpa`), so `dig -x` and
+    log tools show device names. Needs a reverse index and a PTR RDATA writer (a name, not
+    a pointer to the question).
+  - **Conditional forwarding**: send a suffix (`*.lan`, the reverse zone) to a different
+    upstream, typically the router's DHCP-fed DNS. Needs a per-query upstream override in
+    `forwardUdp`/`tcpForward`, which P4.3's `Upstreams` makes the natural seam.
+  - **CNAME / host overrides** (e.g. forcing a safe-search host). A CNAME answer needs a
+    target name in RDATA and, to be useful, the target's address resolved too.
+  - Wildcard local names (`*.nas.lan`), if anyone asks.
 - **P4.5 — blocklist normalization & footprint.** The two lists (StevenBlack hosts + hagezi
   wildcards) overlap heavily and the raw bodies are retained for the process
   lifetime via `Writer.Allocating` inside each list (`file_body` is never freed until
@@ -779,8 +792,8 @@ should list a second upstream and check a failover against a real one. Leads tow
 (DoT / DoH).
 
 **Then, by appetite:**
-- **P4.4 local records / conditional forwarding** — names for LAN devices, the most-asked
-  sinkhole feature after blocking.
+- **P4.4 local records / conditional forwarding** — the first slice (local A/AAAA, reloaded
+  on SIGHUP) ✅ 2026-12-04. Next: PTR from the same file, then conditional forwarding.
 - **P4.5 blocklist footprint** and **P4.6 sinkhole observability** (query log, top
   blocked, per-client ratios — needs step 3 and a privacy decision).
 - **Small items, sprinkle in anytime:** CLI flags (P2.1); Vortex reporting its bound port,

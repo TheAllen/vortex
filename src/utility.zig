@@ -10,6 +10,7 @@ const edns = @import("dns/edns.zig");
 const Gate = @import("utils/allowed_clients.zig").Gate;
 const BlockResponse = @import("dns/blocked_response.zig").Strategy;
 const Upstreams = @import("utils/upstreams.zig").Upstreams;
+const LocalRecords = @import("dns/local_records.zig").LocalRecords;
 
 /// The TCP listener and its connection table (P3.6), or absent when
 /// `VORTEX_MAX_TCP_CONNS=0`.
@@ -81,6 +82,10 @@ pub const Context = struct {
 
     /// How a blocked name is answered (P4.1), from `VORTEX_BLOCK_RESPONSE`.
     block_response: BlockResponse = .null_ip,
+
+    /// Names answered locally (P4.4), or null when `VORTEX_LOCAL_RECORDS` is
+    /// unset, which keeps the lookup out of the hot path entirely.
+    local_records: ?*LocalRecords = null,
 
     pub fn init(
         client_socket: *const std.Io.net.Socket,

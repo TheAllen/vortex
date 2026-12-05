@@ -9,6 +9,82 @@ Newest first. Open work lives in [next_steps.md](next_steps.md).
 
 ---
 
+## Landed 2026-12-04 — P4.4: local records, first slice
+
+**`VORTEX_LOCAL_RECORDS` names a file of LAN names, in `/etc/hosts` format.** An address,
+then one or more names, `#` comments to the end of the line. Unset by default. Scoped on
+2026-12-04 to A/AAAA only. PTR, conditional forwarding and CNAMEs stay open under P4.4.
+
+**A listed name is ours for every type** (`dns/local_records.zig`). A and AAAA get every
+address listed for the name in that family, in file order, with the same 60 s TTL as a
+null-IP block. Any other type, and a family the name has no address in, gets NODATA with the
+synthetic SOA. Forwarding those instead would send a LAN name to the internet and bring back
+NXDOMAIN, which some clients take as a reason to drop the A they already have. Matching is
+exact: `nas.lan` answers neither `media.nas.lan` nor `lan`.
+
+**Local records come before the allowlist and both blocklists.** `decide` consults them right
+after the OPT checks. A name the operator wrote down resolves to what they wrote, even if a
+list they do not control blocks it. The override is the name, not the list: other names on
+the same list stay blocked.
+
+**Strict parsing.** A bad address (including a port, brackets or a `%zone`), a name that is
+not a hostname (labels 1–63 of letters, digits, `-`, `_`; 253 in all), an address with no
+name, or a ninth address for one name in one family is an error naming the line. At startup
+that refuses to start, before the sockets and the blocklist download, so a typo fails in
+milliseconds. A missing file does the same. The file is the operator's own, so a mistake in
+it is reported, not skipped. Names are lowercased and lose one trailing root dot, so they
+compare equal to a parsed QNAME. An exact repeat of an address is dropped.
+
+**Why 8 per family.** It keeps every local answer inside 512 bytes with no EDNS, so one is
+never truncated: the longest question (271 bytes with its header) plus 8 AAAA (224) plus our
+OPT (11) is 506. A unit test pins the arithmetic against `wireLen`.
+
+**SIGHUP re-reads the file**, on the main thread, before it wakes the refresher. Reading a
+few kilobytes off local disk does not need the refresher, and a reload has to work with
+blocklist refresh disabled too. A file that no longer parses is refused, and the names
+already loaded stay (`err`: "local records reload failed: …; keeping N names"), so a typo
+saved mid-edit does not make every LAN name vanish. A generation is one arena behind a
+pointer swapped under an `RwLock`, the same shape as the blocklist `Policy`. A lookup copies
+its answers out under the shared lock, so the reply never points into a freed generation.
+"SIGHUP ignored" is now logged only when there is neither refresh nor local records.
+
+**What else changed.** `blocked_response.Options.answer` became `answers`, a slice, so one
+reply can carry several records. `Plan` moved with it, and gained `Plan.nodata`. The query
+log has a new verdict, `local`, and the `stats` event a `local` count.
+
+**Tests:** 13 unit tests (11 in `local_records.zig`, including its `refAllDecls` guard: hosts
+grammar with tabs, CRLF, comments and aliases; NODATA for the missing family, other types and
+non-IN classes; exact matching; file order and dedupe; the cap per family; every rejection,
+with its line number; name limits; an empty file; the generation swap; the 512-byte bound.
+Plus multi-answer `buildInto` and the setting) and 6 integration cases:
+
+- a local name: both addresses in order for A, NODATA with SOA for AAAA, nothing upstream,
+  and a name under it forwarded
+- a local record overriding the blocklist, logged as `verdict=local`, with another listed
+  name still blocked
+- the same answer over TCP
+- SIGHUP: a new file replaces the old (both directions), then a broken file is refused and
+  the live names keep answering, with refresh disabled
+- a malformed file refuses to start, naming line 2
+- a missing file refuses to start
+
+**Mutation-checked, 12 of 12 killed.** Each rule broken on purpose, one at a time:
+
+| Mutation | Caught by |
+|---|---|
+| Another type forwarded instead of NODATA | unit (NODATA) + integration (A/AAAA case) |
+| NODATA without the SOA | unit (NODATA) + integration (A/AAAA case) |
+| Names not lowercased | unit (grammar, `normalizeName`) |
+| An exact repeat kept | unit (file order and dedupe) |
+| Only the first address answered | unit ×2 + integration (A/AAAA case) |
+| ANCOUNT always 1 | unit (multi-answer `buildInto`) + integration (A/AAAA case) |
+| SIGHUP never installs | integration (SIGHUP) |
+| SIGHUP reloads only with refresh on | integration (SIGHUP) |
+| An unreadable file starts with no records | integration (malformed, missing) |
+| The trailing root dot kept | unit (grammar, `normalizeName`) |
+| A bad line skipped, not refused | unit (rejections) + integration (SIGHUP) |
+| Blocklist consulted before local records | integration (override) |
+
 ## Landed 2026-12-04 — P4.3: upstream failover
 
 **`VORTEX_UPSTREAM_HOST` is a list, tried in strict priority order.** `192.168.1.1, 1.1.1.1`

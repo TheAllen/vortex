@@ -11,6 +11,79 @@ are stated explicitly below so the number can be argued with rather than just qu
 
 ---
 
+## Snapshot — 2026-12-04
+
+> **≈ 84.3% complete** (80.3 → 84.3). Two landings, both in the sinkhole band: P4.3 upstream
+> failover and the first slice of P4.4, local A/AAAA records. **Scored after the fact.**
+> Unlike 11-22 (pm), no per-item targets were set before the work, so treat the band
+> estimates below as a proposal to argue with, not a measurement.
+>
+> Source: 11,221 lines of Zig across 25 files in `src/` (+1,456, two new files:
+> `utils/upstreams.zig` and `dns/local_records.zig`), plus 3,396 lines in `tests/` (+480).
+> `zig build test` → **289/289 pass**, a 227-test unit suite plus **62 integration cases**, on
+> both Zig 0.17.1 and 0.16.0 (the CI pin). Debug only; ReleaseSafe was not re-run for this
+> snapshot.
+>
+> **Neither landing is on `main`.** P4.3 is commit `84e8c9a` on `feat/upstream-failover`
+> (pushed, no PR merged yet), on top of the unmerged docs commit `2c19836`. P4.4 is staged,
+> uncommitted, on `feat/local-records`, branched from it. `main` is still at `61dcc43`.
+>
+> What moved the number:
+> - **Sinkhole, ~28% → ~52%** (+3.6). P4.3 (+14 points of the band): an ordered upstream
+>   list, a 1.5 s attempt timeout re-sent to the next upstream inside the 5 s deadline, three
+>   timeouts mark an upstream down for 30 s. P4.4, first slice (+10): `VORTEX_LOCAL_RECORDS`,
+>   a hosts-format file answered locally ahead of the blocklists, re-read on SIGHUP.
+> - **Protocol, ~85% → ~87%** (+0.4). The multi-upstream half of P3.7, which P4.3 delivers.
+>   DoT/DoH, the larger half, is untouched. Counted small on purpose, so the same work is not
+>   scored twice.
+>
+> **The sentence this retires is "one bad upstream takes DNS down for the house."** It also
+> takes the first step on "names for LAN devices," the most-asked sinkhole feature after
+> blocking.
+
+### Breakdown
+
+| Area | Weight | Done | Contribution | Notes |
+|---|---:|---:|---:|---|
+| Core query datapath | 30% | ~99% | 29.7 | Unchanged. The datapath gained re-sends and a 250 ms sweeper tick, but the timing constants (1.5 s attempt, 5 s deadline, 30 s down) are still hard-coded |
+| Operability | 25% | ~80% | 19.9 | Unchanged. Small additions: SIGHUP also reloads local records, and the `stats` line gained `local` and `retried`. Still open: a real systemd host, sd_notify, CLI flags, a metrics endpoint, config reload |
+| Protocol completeness | 20% | ~87% | 17.4 | **+2.** Multi-upstream with failover. Open: DoT/DoH (P3.7), and TCP failover on a hang rather than only on errors (`std.Io` streams have no timeout) |
+| Sinkhole feature set | 15% | ~52% | 7.8 | **+24.** P4.3 failover; P4.4 local A/AAAA. Open: the rest of P4.4 (PTR, conditional forwarding, CNAME), P4.5 list footprint, P4.6 the observability surface |
+| Tests + CI | 10% | ~95% | 9.5 | Unchanged. 200 behavior tests (from 176) and 62 integration cases (from 50). 20 mutations across the two landings, all killed. The three 09-12 gaps are still open |
+| **Total** | **100%** | | **≈ 84.3** | |
+
+**Counted exactly: 227 = 200 behavior tests + 25 `refAllDecls` guards + 1 aggregator + 1
+no-op.** Regenerated per file in [Where the code actually is](#where-the-code-actually-is).
+
+### The finding worth keeping
+
+**A warning in a comment did not stop the mistake it warns about.** `harness.zig` documents
+that `realPathFileAlloc` returns a sentinel-terminated slice, and that freeing it as a plain
+`[]u8` returns one byte too few. The first P4.4 integration helper did exactly that, and five
+cases crashed. A test caught it in one run, so it cost minutes, but it is the board's
+recurring pattern in miniature: **written down is not the same as enforced.** The helper now
+returns `[:0]u8`, so the type carries the rule instead of the comment.
+
+**One ordering rule is guarded only end to end.** Of P4.4's 12 mutations, "consult the
+blocklist before local records" was caught by a single integration case and by no unit test,
+because the order lives in `decide`, which has no unit tests. That is the impure-seam point
+from 09-05 again. The case is cheap and it held, but if that case is ever rewritten, keep
+the override assertion in it.
+
+### What did not move, and why
+
+**Still nothing has run on a real network.** Step 1 is still undone, and it now has more to
+check: a second upstream and a real failover, and a local records file under the hardened
+unit. One thing to verify there, unconfirmed from here: the unit runs as a `DynamicUser`,
+while `vortex.env` is installed root-owned with mode `640`, which that user may not be able
+to read.
+
+**Tests + CI did not move.** Twenty-four more behavior tests and twelve more integration cases,
+all mutation-checked, but this repeats the pattern the band already credits. The three 09-12
+gaps (no concurrent-UDP case, the unreachable supervisor, the port-0 race) are still open.
+
+---
+
 ## Snapshot — 2026-11-22 (pm)
 
 > **≈ 80.3% complete** (73.3 → 80.3). The largest single-day move on this board: the P2.7
@@ -849,51 +922,60 @@ is the deployability block below plus the sinkhole band — which is a better po
 percentage suggests, because that block moves *utility* far more than it moves this number.
 
 ### → beyond: the sinkhole band
-~~P4.1 (per-qtype strategy)~~ ✅ 2026-11-22, P4.4 (local records / conditional forwarding), P4.6 (observability
-surface). Optional depending on whether the goal is "a real blackhole" or "keep learning
+~~P4.1 (per-qtype strategy)~~ ✅ 2026-11-22, ~~P4.3 (upstream failover)~~ ✅ 2026-12-04, P4.4 (local
+records ✅ 2026-12-04; PTR, conditional forwarding and CNAME still open), P4.5 (list footprint),
+P4.6 (observability surface). Optional depending on whether the goal is "a real blackhole" or "keep learning
 DNS" — the branch [next_steps.md](next_steps.md) flags at the end of its Suggested order.
 
 ---
 
 ## Where the code actually is
 
-Regenerated from `wc -l` and `grep '^test '` on 2026-11-22. Test counts exclude each
+Regenerated from `wc -l` and `grep '^test '` on 2026-12-04. Test counts exclude each
 file's `refAllDecls` guard, `main.zig`'s aggregator and its one no-op, so this column is
-**behavior tests only**: it sums to 176, not the 201 the unit runner reports.
+**behavior tests only**: it sums to 200, not the 227 the unit runner reports.
 
 ```
-src/ — 9,765 lines of Zig, 23 files
+src/ — 11,221 lines of Zig, 25 files
 
-src/main.zig                      1488  ingress, decide, dispatcher, TCP, signals      2 tests  <- +1 no-op, +1 aggregator
+src/main.zig                      1684  ingress, decide, dispatcher, TCP, sweeper, signals  2 tests  <- +1 no-op, +1 aggregator
 src/dns/cache.zig                 1362  key + context, entry, map, TTL policy         35 tests
-src/settings.zig                   983  runtime config: .env parse, precedence, Source 13 tests
+src/settings.zig                  1074  runtime config: .env parse, precedence, Source 15 tests
+src/utils/pending_table.zig        676  proxy-ID table, cap, query copy, re-sends     11 tests
 src/obs/log.zig                    652  logfmt logFn, escaping writer, level + format 12 tests
 src/dns/resource_record.zig        623  RR walk, iterator, rdata types                17 tests
-src/dns/blocked_response.zig       482  null-IP/NODATA/NXDOMAIN plan + assembly       11 tests
+src/dns/blocked_response.zig       518  null-IP/NODATA/NXDOMAIN plan + assembly       12 tests
+src/dns/local_records.zig          466  hosts-format local names, reload generations  10 tests  <- new 12-04
 src/blocklist/acquire.zig          457  fetch, retry, on-disk list cache               5 tests
-src/utils/pending_table.zig        455  proxy-ID table, cap, sweeper, question hash    8 tests
+src/utils/upstreams.zig            412  upstream list, priority pick, health           8 tests  <- new 12-04
 src/dns/header.zig                 412  parse, validateQuery, reply builders           9 tests
-src/utils/allowed_clients.zig      389  client allowlist: ranges, parse, Gate          9 tests  <- new 11-22
+src/utils/allowed_clients.zig      389  client allowlist: ranges, parse, Gate          9 tests
 src/dns/name_reader.zig            377  name reading, pointer following               17 tests
 src/blocklist/policy.zig           347  generations behind an RwLock, decide chain     6 tests
 src/dns/edns.zig                   254  OPT find/parse, clamp, cache class             9 tests
+src/obs/query_event.zig            251  per-query record, verdicts, counters           3 tests
 src/blocklist/domain_blocklist.zig 230  exact-match list, URL or file                  3 tests
 src/utils/conn_table.zig           229  TCP connection slots, idle cancel              4 tests
-src/obs/query_event.zig            225  per-query record, verdicts, counters           3 tests  <- new 11-22
 src/blocklist/suffix_blocklist.zig 180  parent-label walk, URL or file                 4 tests
-src/utils/signals.zig              125  SIGINT/SIGTERM/SIGHUP to atomic flags          2 tests  <- new 11-22
+src/utils/signals.zig              125  SIGINT/SIGTERM/SIGHUP to atomic flags          2 tests
+src/utility.zig                    124  Context, Refresher, Tcp                        0 tests
 src/dns/question.zig               119  QName parse, lowercasing                       4 tests
-src/utility.zig                    116  Context, Refresher, Tcp                        0 tests
 src/blocklist/allowlist.zig         99  comptime allowlist                             1 test
 src/utils/backoff.zig               92  shared backoff schedule                        2 tests
 src/dns/authority.zig               69  34-byte synthetic SOA                          0 tests
 
-tests/ — 2,916 lines of Zig, 3 files
+tests/ — 3,396 lines of Zig, 3 files
 
-tests/integration.zig             1629  the 50 end-to-end cases                       50 tests
-tests/harness.zig                  938  child process, fake upstream, scratch config   0 tests
+tests/integration.zig             2039  the 62 end-to-end cases                       62 tests
+tests/harness.zig                 1008  child process, fake upstreams, scratch config  0 tests
 tests/wire.zig                     349  independent DNS encode/decode for assertions   0 tests
 ```
+
+*12-04: both landings followed the pure-first pattern again. Upstream health and selection
+(`upstreams.zig`) and the hosts grammar, lookup and generation swap (`local_records.zig`) are
+socket-free and tested there. `main.zig` grew by about 200 lines, for the re-send path in
+the sweeper, failover over TCP, and the SIGHUP reload, and still has no behavior tests of
+its own: that seam is covered only by the integration cases.*
 
 *11-22: `main.zig` is the largest file again, at 1,488 lines, past `cache.zig`. P2.4 moved
 the ingress loop into a function of its own, and P2.3 threaded a `Meta` through `decide` and a
@@ -972,6 +1054,9 @@ P2.5's harness would look.
 | 2026-09-12 | ~60.0% | **P2.5 integration harness.** [tests/](../tests/) spawns the real binary against a scratch `.env` and a fake upstream it owns both ends of, and drives it over UDP: 12 cases covering forwarding, exact and suffix blocking, all three ingress rejections, both oversize paths, the upstream timeout, a forged reply, and a cache hit. `zig build test` → 143/143; `-Dtest-filter` narrows to one case in ~0.4 s. **No `src/` behavior changed** — the pass adds evidence, not capability, which is why only Tests + CI moved. All 12 cases mutation-checked, and the one mutation that failed to *compile* was rewritten rather than counted. Findings: the mutation run caught no bug in `src/` and one deadlock in the harness's own diagnostic path — `Child.kill` closes and nulls `child.stderr`, so a drain must detach the pipe *before* the kill and read it *after* |
 | 2026-09-13 | ~62.4% | **P2.2 blocklist resilience**: retry, on-disk list cache, fail-open/closed policy, periodic refresh with generations swapped behind an `Io.RwLock`. Tests → 162/162. Finding: two new integration cases passed before the feature worked, because they never waited long enough for the refresh timer |
 | 2026-11-15 | ~71.8% | Catch-up across five landings, 09-15 → 10-06: the cache reclaims expired entries on read; background loops get their own threads (a **startup hang on ≤ 3 CPUs**, found by reading std rather than by a test); **P1.5** pending cap; TC=1 never cached and hits echo client casing; **P3.5/P3.6 EDNS0 + TCP**; **P2.6** systemd unit and dual-stack. Then the Zig 0.17 port. Tests → 208/208 (173 unit, 35 integration). **P2.7 rescoped** from rate limiting to a client allowlist: behind home NAT amplification does not apply, but the shipped `::` listener can be reached over IPv6 |
+| 2026-11-22 | ~73.3% | P2.7 client allowlist (PR #15). Tests → 222/222 (184 unit, 38 integration) |
+| 2026-11-22 (pm) | ~80.3% | P2.7 closeout, **P4.1** blocked-response strategy, **P2.4** graceful shutdown + SIGHUP refresh, **P2.3 phase 2** per-query record and counters. Tests → 251/251 (201 unit, 50 integration), on both toolchains. Finding: P2.4 passed on 0.17.1 and hung on 0.16.0 |
+| 2026-12-04 | ~84.3% | **P4.3** upstream failover and **P4.4 first slice**, local A/AAAA records. Tests → 289/289 (227 unit, 62 integration), on both toolchains; 20 mutations, all killed. Scored after the fact, with no targets set in advance. Neither landing is on `main` yet |
 | 2026-09-11 | ~58.8% | **P2.1 local-file blocklist source.** `VORTEX_BLOCKLIST_SOURCE` / `VORTEX_SUFFIX_BLOCKLIST_SOURCE` take a URL *or* a path, resolved by scheme through a new `Source` union; the old `_URL` names are a fatal error naming the replacement, not a silent fall back to the default list. Acquisition split from parsing in both blocklists (`load` / `build`), which gave two zero-coverage logic files their first tests. Tests → 131/131, 104 → 113 behavior tests, four mutation-checked. **The point of the pass is a precondition removed, not a feature added:** P2.5's harness has been the largest gap for five snapshots and was blocked on exactly this. Findings: the `*.`-prefix footgun was documented in three files and verified in none (now a test), and `Writer.Allocating.initOwnedSlice` silently yields an empty `written()` — a third independent route to "loads clean, blocks nothing" |
 | 2026-09-08 | ~57.9% | Housekeeping sweep: `parseRdata` fixed + 7 tests, `refAllDecls` guards on all 16 modules, `root.zig` and its module deleted. Tests → 122/122. Bought one new property — `zig build test` now type-checks `main` — and correctly moved the number very little, because compiling is not testing |
 | 2026-09-05 | ~50.2% | P3.2 upstream record parsing: [resource_record.zig](../src/dns/resource_record.zig), a pull-based iterator wired into `dispatcherLoop` as a read-only observer — the name reader's first datapath caller. Tests → 69/69 (66 real), second fuzz target. **Two guards from the plan were not built** (TC=1 and QDCOUNT≠1 skips). The pass's real value was again a *finding*: **`parseRdata` does not compile** and four merged PRs plus CI never noticed, because nothing calls it. Lazy analysis, round two — and this time `zig build` does not catch it either |
